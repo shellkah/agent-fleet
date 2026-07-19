@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet data-dc-atomics>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  body{margin:0;min-height:100vh;background:oklch(0.13 0.008 260);color:oklch(0.93 0.005 260);font-family:'IBM Plex Sans',system-ui,sans-serif;display:flex;align-items:center;justify-content:center;padding:48px}
+  a{color:oklch(0.72 0.11 260)}a:hover{color:oklch(0.8 0.12 260)}
+</style>
+</helmet>
+
+<div style="width:320px;background:oklch(0.185 0.006 260);border:1px solid oklch(0.31 0.012 260);border-radius:13px;overflow:hidden;color:oklch(0.93 0.005 260);box-shadow:0 22px 50px -20px rgba(0,0,0,.6)">
+  <div style="display:flex;align-items:center;justify-content:space-between;padding:14px 16px;border-bottom:1px solid oklch(0.27 0.01 260)">
+    <div style="display:flex;align-items:center;gap:9px">
+      <span style="font-size:13px;font-weight:600">agent-fleet</span>
+      <sc-if value="{{ badgeActive }}" hint-placeholder-val="{{ true }}"><span style="font-size:10.5px;font-weight:600;font-family:'IBM Plex Mono',monospace;padding:2px 8px;border-radius:20px;color:oklch(0.85 0.14 25);background:color-mix(in oklch,oklch(0.66 0.19 25) 20%,transparent)">{{ badge }} need you</span></sc-if>
+    </div>
+    <div style="display:flex;border:1px solid oklch(0.32 0.01 260);border-radius:7px;overflow:hidden;font-family:'IBM Plex Mono',monospace;font-size:10px">
+      <span onClick="{{ toggleEdge }}" style="padding:3px 8px;cursor:pointer;{{ edgeLeftSty }}">L</span>
+      <span onClick="{{ toggleEdge }}" style="padding:3px 8px;cursor:pointer;{{ edgeRightSty }}">R</span>
+    </div>
+  </div>
+  <sc-for list="{{ rows }}" as="row" hint-placeholder-count="4">
+    <div onClick="{{ row.toggle }}" style="position:relative;padding:12px 16px;border-bottom:1px solid oklch(0.23 0.008 260);cursor:pointer" style-hover="background:oklch(0.21 0.008 260)">
+      <sc-if value="{{ row.showAlert }}" hint-placeholder-val="{{ true }}"><div style="position:absolute;inset:0;background:color-mix(in oklch,{{ row.color }} 9%,transparent);box-shadow:inset 3px 0 0 {{ row.color }},0 0 22px -8px {{ row.color }};pointer-events:none"></div></sc-if>
+      <div style="position:relative;display:flex;align-items:center;gap:11px">
+        <div style="flex:none;width:12px;height:12px;display:flex;align-items:center;justify-content:center">
+          <sc-if value="{{ row.isBusy }}" hint-placeholder-val="{{ true }}"><div style="width:12px;height:12px;border-radius:50%;border:2px solid oklch(0.35 0.01 260);border-top-color:{{ row.color }};transform:rotate(135deg)"></div></sc-if>
+          <sc-if value="{{ row.notBusy }}" hint-placeholder-val="{{ true }}"><div style="position:relative;width:12px;height:12px;display:flex;align-items:center;justify-content:center"><sc-if value="{{ row.showAlert }}"><div style="position:absolute;inset:-2px;border-radius:50%;border:1px solid {{ row.color }};opacity:.5"></div></sc-if><div style="width:9px;height:9px;border-radius:50%;background:{{ row.color }}"></div></div></sc-if>
+        </div>
+        <div style="min-width:0;flex:1">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <span style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{ row.name }}</span>
+            <span style="flex:none;font-size:10px;font-weight:600;padding:2px 8px;border-radius:20px;color:{{ row.color }};background:color-mix(in oklch,{{ row.color }} 15%,transparent)">{{ row.label }}</span>
+          </div>
+          <div style="font-family:'IBM Plex Mono',monospace;font-size:11px;color:oklch(0.72 0.015 260);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{ row.step }}</div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:3px">
+            <span style="font-family:'IBM Plex Mono',monospace;font-size:10.5px;color:oklch(0.5 0.01 260);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{ row.cwd }}</span>
+            <span style="flex:none;font-family:'IBM Plex Mono',monospace;font-size:10.5px;color:oklch(0.5 0.01 260)">{{ row.time }}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </sc-for>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script>
+class Component extends DCLogic {
+  constructor(...a){
+    super(...a);
+    this.states = {
+      busy:    {label:'Busy',    color:'oklch(0.76 0.11 165)', attention:false},
+      idle:    {label:'Idle',    color:'oklch(0.6 0.01 260)',  attention:false},
+      done:    {label:'Done',    color:'oklch(0.8 0.13 82)',   attention:true},
+      blocked: {label:'Blocked', color:'oklch(0.66 0.19 25)',  attention:true},
+      stalled: {label:'Stalled', color:'oklch(0.8 0.13 82)',   attention:true},
+      failed:  {label:'Failed',  color:'oklch(0.62 0.2 25)',   attention:true},
+    };
+    this.sessions = [
+      {id:'api',  state:'blocked', name:'api-gateway',       step:'Allow  rm -rf build/  ?',     cwd:'~/work/api-gateway',        time:'0:08'},
+      {id:'docs', state:'done',    name:'docs-site',         step:'Finished · 12 files changed', cwd:'~/projects/docs-site',      time:'0:34'},
+      {id:'etl',  state:'stalled', name:'data-pipeline',     step:'Running test suite…',         cwd:'~/work/etl',                time:'4:02'},
+      {id:'ovl',  state:'busy',    name:'claude-overlay-4f', step:'Refactoring focus subsystem', cwd:'~/projects/claude-overlay', time:'2:14'},
+    ];
+  }
+  state = { acked:{}, edge:'right' };
+  _togglers = {};
+  _cache = null;
+  _cacheKey = '';
+  toggle(key){ this.setState(s=>({acked:{...s.acked,[key]:!s.acked[key]}})); }
+  toggleFor(key){ return this._togglers[key] || (this._togglers[key]=()=>this.toggle(key)); }
+  build(){
+    return this.sessions.map(s=>{
+      const st=this.states[s.state], key=s.id;
+      const acked=!!this.state.acked[key];
+      const showAlert=st.attention&&!acked;
+      const isBusy=s.state==='busy';
+      return {...s, label:st.label, color:st.color, attention:st.attention,
+        acked, showAlert, isBusy, notBusy:!isBusy, toggle:this.toggleFor(key)};
+    });
+  }
+  renderVals(){
+    const sig=JSON.stringify(this.state.acked)+'|'+this.state.edge;
+    if(this._cache && this._cacheKey===sig) return this._cache;
+    const rows=this.build();
+    const badge=rows.filter(r=>r.attention&&!r.acked).length;
+    const e=this.state.edge;
+    const seg=(side)=> e===side
+      ? 'background:oklch(0.34 0.012 260);color:oklch(0.96 0.004 260)'
+      : 'background:transparent;color:oklch(0.5 0.01 260)';
+    this._cacheKey=sig;
+    this._cache={
+      rows, badge, badgeActive:badge>0,
+      toggleEdge:this._edger || (this._edger=()=>this.setState(s=>({edge:s.edge==='right'?'left':'right'}))),
+      edgeLeftSty:seg('left'), edgeRightSty:seg('right'),
+    };
+    return this._cache;
+  }
+}
+</script>
+</body>
+</html>
