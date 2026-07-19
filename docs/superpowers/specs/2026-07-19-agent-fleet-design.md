@@ -59,8 +59,8 @@ before this design was written. They are the load-bearing assumptions.
 | Assumption | Verification |
 |---|---|
 | Sessions are enumerable | `~/.claude/sessions/<pid>.json`, one per live session |
-| Session state is readable | `status` field, values `busy` and `idle` |
-| No distinct "blocked" status exists | Binary inspection — only `busy`/`idle` are written |
+| Session state is readable | `status` field, values `busy`, `idle`, **and `waiting`** |
+| A blocked session is directly identifiable | `status == "waiting"`, with `waitingFor` naming the reason |
 | Current step is readable | `~/.claude/tasks/<sessionId>/<n>.json`, `activeForm` of the `in_progress` task |
 | Tool activity is readable | `~/.claude/projects/<enc-cwd>/<sessionId>.jsonl` |
 | Terminal is reachable from PID | `/proc` parent walk: `claude → bash → konsole` |
@@ -69,8 +69,50 @@ before this design was written. They are the load-bearing assumptions.
 | Tab-to-shell mapping is exact | `org.kde.konsole.Session.processId()` |
 | One window per Konsole process | All three running instances report exactly 1 window |
 
-The absence of a `blocked` status is why hook installation exists at all. Without
-hooks, a permission prompt is indistinguishable from a slow tool call.
+#### Correction: `status` is three-valued, and `Blocked` needs no hooks
+
+An earlier draft of this spec recorded "only `busy`/`idle` are ever written" as a
+verified finding. **That was wrong**, and it was wrong in the direction that matters:
+it justified the entire hook layer. Three independent checks against live session
+files caught it. The status writer in 2.1.215 is:
+
+```js
+function tdf(e) {
+  let t = gNb(e);
+  if (t !== undefined) return { status: "waiting", waitingFor: t };
+  return { status: e.isLoading || e.delegatedActive ? "busy" : "idle", waitingFor: undefined };
+}
+function gNb(e) {
+  if (e.sandboxHostPrompt || e.workerSandboxPrompt) return "sandbox request";
+  if (e.elicitationPrompt)                          return "input needed";
+  if (e.managedSettingsSecurityPrompt)              return "dialog open";
+  if (e.topDialogWaitingFor !== undefined)          return e.topDialogWaitingFor;
+  if (e.pendingWorkerRequest)                       return "worker request";
+  if (e.pendingSandboxRequest)                      return "sandbox request";
+  if (e.isShowingLocalJSXCommand)                   return "dialog open";
+  return undefined;
+}
+```
+
+So `status` is `waiting | busy | idle`, and `waitingFor` carries a human-readable
+reason: one of `"sandbox request"`, `"input needed"`, `"dialog open"`,
+`"worker request"`, or an arbitrary string supplied by whichever dialog is open —
+which is where a tool-permission prompt surfaces.
+
+Two consequences, both improvements:
+
+1. **`Blocked` is directly readable from the filesystem.** No hooks, no inference,
+   no confusion with `Stalled`. A session waiting on you is `status == "waiting"`.
+2. **`waitingFor` is a ready-made step string** for a blocked row — better than
+   anything a hook payload would have given us, because it names the specific
+   reason rather than just signalling that *something* needs attention.
+
+This demotes hooks from load-bearing to a refinement (see §4). It also means the
+file-watching base layer alone delivers all six states, which was not true when the
+detection approach was chosen.
+
+This correction is exactly the risk in §12 row 1 materialising during design rather
+than in production, and it is the reason the replay test exists.
 
 ### Session file shape
 
@@ -85,9 +127,17 @@ hooks, a permission prompt is indistinguishable from a slow tool call.
   "kind": "interactive",
   "name": "claude-overlay-4f",
   "status": "busy",
+  "waitingFor": null,
   "updatedAt": 1784453115035,
   "statusUpdatedAt": 1784453115035
 }
+```
+
+A blocked session instead reads:
+
+```json
+  "status": "waiting",
+  "waitingFor": "input needed",
 ```
 
 `procStart` is the process start time in jiffies. It guards against PID reuse and
@@ -112,6 +162,14 @@ Hooks reach the running overlay by appending a JSON line to
 server, no port, no handshake. Events queue on disk if the overlay is down, the
 whole hook path is debuggable with `tail -f`, and hook input arrives through the
 same code path as every other input.
+
+**Hooks are a refinement, not a mechanism.** They were specified when `Blocked`
+appeared undetectable from files; the `waiting` correction in §3 removes that
+justification entirely. What remains is narrow — the `Stop` hook confirms `Done` one
+tick before the `busy → idle` transition infers it, and the `Notification` hook also
+fires on Claude Code's own 60-second idle prompt, which no file expresses. Neither
+is load-bearing. **A build with the hook layer omitted delivers all six states.**
+Sequence it as optional polish, or drop it and lose nothing but a tick of latency.
 
 ### Layering
 
@@ -177,7 +235,8 @@ struct Facts {
     session_id: Uuid,
     cwd: PathBuf,
     name: String,
-    disk_status: DiskStatus,        // Busy | Idle
+    disk_status: DiskStatus,        // Busy | Idle | Waiting
+    waiting_for: Option<String>,    // the reason, when disk_status == Waiting
     status_updated_at: Timestamp,
     session_file_present: bool,
     process_live: bool,             // pid alive AND procStart matches
@@ -193,17 +252,38 @@ Evaluated in priority order; first match wins.
 
 1. `!session_file_present` → drop from roster (clean exit)
 2. `!process_live` → `Failed`
-3. `hook_events` non-empty → the **chronologically last** event decides:
+3. `disk_status == Waiting` → `Blocked`, with `waiting_for` as the step text
+4. `hook_events` non-empty → the **chronologically last** event decides:
    `Notification → Blocked`, `Stop → Done`
-4. `disk_status == Busy` and `now - last_activity_at > stall_after` → `Stalled`
-5. `disk_status == Busy` → `Busy`
-6. `disk_status == Idle` and acknowledged → `Idle`
-7. `disk_status == Idle` → `Done`
+5. `disk_status == Busy` and `now - last_activity_at > stall_after` → `Stalled`
+6. `disk_status == Busy` → `Busy`
+7. `disk_status == Idle` and acknowledged → `Idle`
+8. `disk_status == Idle` → `Done`
 
-Rule 3 resolves by recency rather than by event type. Several hooks can land inside
+Rule 3 outranks rule 4 because the session file describes the session's state *now*,
+while a hook event describes something that happened at some point since the last
+tick. When they disagree, the file wins.
+
+Rule 3 is also what makes `Blocked` *stable*. Were `Blocked` reachable only through
+rule 4, it would survive exactly one tick — hook events drain each tick, and a
+blocked session still reads `busy` on disk, so the next tick would fall through to
+`Stalled`. Keying it to `waiting` instead means the state persists for exactly as
+long as Claude is actually waiting on you.
+
+Rule 4 resolves by recency rather than by event type. Several hooks can land inside
 one tick — a `Notification` followed by a `Stop` is ordinary when the user answers a
 prompt quickly — and type-priority would leave such a session showing `Blocked`
 after it had already finished.
+
+### Cold start
+
+On the first tick after launch, every session is seeded as **acknowledged**
+(`acked_gen = attention_gen`). Without this, starting the panel next to four
+long-finished sessions paints an immediate wall of amber and fires four
+notifications thirty seconds later, for work you finished hours ago. Attention is
+for *changes observed while watching*, not for a backlog. Sessions that transition
+afterwards raise attention normally, because the transition bumps `attention_gen`
+past the seeded ack.
 
 ### Acknowledgment
 
@@ -415,3 +495,17 @@ The first row is the structural risk of the whole project: `agent-fleet` reads f
 that are an implementation detail of another program and carry no compatibility
 guarantee. The design's answer is that every reader degrades — a missing or renamed
 field costs fidelity, never stability.
+
+**That risk already materialised once, during design.** This spec recorded "only
+`busy`/`idle` are ever written" as a *verified finding*, and built the hook layer on
+top of it. It was wrong (§3). The error survived a spec self-review and was caught
+only when three independent readers checked the claim against live session files
+rather than against the spec. Two lessons are now baked into the plan:
+
+- **A field's observed values are not its domain.** Every value seen at the time was
+  `busy` or `idle`; none of the four sessions happened to be blocked. Enumerating a
+  domain requires reading the writer, not sampling the output.
+- **Unknown enum values must be loud.** Readers tolerate unknown `status` values
+  without crashing, *and* surface them — a drift canary in the replay test fails on
+  any value outside the known set, so the next time this happens it is a red test
+  rather than a silently mis-rendered row.
