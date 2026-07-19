@@ -1,0 +1,11 @@
+[package]
+name = "agent-fleet"
+version.workspace = true
+edition.workspace = true
+description = "Always-on-top panel tracking every live Claude Code session."
+
+[dependencies]
+fleet-core = { path = "../fleet-core" }
+anyhow = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
