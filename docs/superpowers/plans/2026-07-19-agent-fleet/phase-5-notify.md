@@ -34,7 +34,7 @@ Read both before starting. Where either disagrees with anything written below it
 
 ### Task 1: The `Notifier` seam and effect dispatch
 
-**Files:** `agent-fleet/src/notify_out.rs` (new), `agent-fleet/src/main.rs` (add `mod notify_out;`)
+**Files:** `agent-fleet/src/notify_out.rs` (new), `agent-fleet/src/lib.rs` (add `pub mod notify_out;`)
 
 **Interfaces:**
 
@@ -144,7 +144,7 @@ Produces:  pub trait Notifier: Send + Sync {
   }
   ```
 
-  Add `mod notify_out;` to `agent-fleet/src/main.rs` alongside the existing module declarations.
+  Add `pub mod notify_out;` to `agent-fleet/src/lib.rs` alongside the existing module declarations. It goes in the **lib** crate, not `main.rs`: Phase 1 established `agent-fleet` as lib + thin bin, and Phase 6 imports `agent_fleet::notify_out::` from the lib. Declaring it in `main.rs` would make it unreachable from there.
 
 - [ ] **Step 2: Run and see it fail**
 
@@ -521,24 +521,20 @@ Produces:  pub enum Command { Watch, Focus { pid: u32 },
 The whole phase lands here: four subcommands, one global flag, and the two lines
 inside Phase 3's loop that turn an `Effect` into something the user can see.
 
-> **Note on argument parsing and module paths.** Phase 3 Task 6 introduced `clap` 4
-> with a two-variant `Cmd` enum; Phase 4 Task 3 bolted `focus` on with a hand-rolled
-> `match`. This task replaces both with one hand-rolled parser, for two reasons that
-> are not stylistic: `--no-notify` is *global* rather than per-subcommand, and Phase 6
-> Task 7 Step 6 extends `Command` and `parse_args` **by name** with a `Panel` variant
-> and a bare-invocation default. Delete the `Cli` and `Cmd` structs and the
-> `use clap::{Parser, Subcommand};` line; nothing else in the workspace uses `clap`,
-> so it can stay in `Cargo.toml` or go with `cargo remove --package agent-fleet clap`.
-> If you keep `clap` instead, these names are load-bearing and must survive verbatim:
-> subcommands `watch`, `focus`, `record`, a global `--no-notify`, and a `Command`
-> enum Phase 6 can add `Panel { demo: bool }` to.
+> **Note on argument parsing.** Phase 3 Task 6 already defines the hand-rolled
+> `Command` / `Invocation` / `parse_args` trio; there is no `clap` anywhere in the
+> workspace. This task **extends** them rather than replacing anything: it adds the
+> `Record` variant and the global `--no-notify` flag. Phase 4 added `Focus { pid }`
+> and Phase 6 adds `Panel { demo: bool }` plus the bare-invocation default, all to
+> the same enum. These names are load-bearing across three phases and must survive
+> verbatim: subcommands `watch`, `focus`, `record`, `panel`, and a global
+> `--no-notify` that parses in either position.
 >
-> Task 1 put `mod notify_out;` in `main.rs`, so the paths below read
-> `crate::notify_out::…`. Phase 6 Task 8 imports
-> `agent_fleet::notify_out::{Notifier, NullNotifier}` from inside the **lib** crate;
-> if you would rather move the module now than then, move the declaration to
-> `src/lib.rs` and read `agent_fleet::notify_out::` for `crate::notify_out::`
-> throughout.
+> **Module path.** Task 1 declares `pub mod notify_out;` in `src/lib.rs`, not in
+> `main.rs`. From inside the lib crate the paths below read `crate::notify_out::…`;
+> from `main.rs` and from Phase 6 they read `agent_fleet::notify_out::…`. Phase 6
+> Task 8 imports `agent_fleet::notify_out::{Notifier, NullNotifier}`, which only
+> resolves because the module lives in the lib.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -734,8 +730,8 @@ inside Phase 3's loop that turn an `Effect` into something the user can see.
 
 - [ ] **Step 3: Write the CLI surface**
 
-  In `agent-fleet/src/main.rs`, delete the `use clap::{Parser, Subcommand};` line and
-  the `Cli` and `Cmd` structs, and add in their place:
+  In `agent-fleet/src/main.rs`, extend Phase 3's `Command` enum and `parse_args`
+  with the `Record` variant and the global `--no-notify` flag:
 
   ```rust
   use crate::notify_out::{NotifierChoice, dispatch};

@@ -6,7 +6,7 @@
 
 **Architecture:** `Roster` folds Phase 1's pure `derive()` + `escalate()` over a `HashMap<SessionId, Tracked>` inside `fleet-core`. Everything else lives in `agent-fleet`: a debounced `notify` watcher over the **three** inputs — `sessions/`, `tasks/` and `projects/`, all of them under `~/.claude` — and an `App::tick()` seam that assembles `Vec<Facts>` from Phase 2's readers and hands them to the roster. There is no fourth input and no state directory of our own: hooks were cut, so `agent-fleet` reads `~/.claude`, writes nothing to it, and owns only `~/.config/agent-fleet/`. Phase 6's UI calls exactly that seam.
 
-**Tech Stack:** Rust 2024, `notify` 8 (inotify), `clap` 4 (derive), `serde`/`serde_json`, `anyhow`. No clock inside `fleet-core` — `now: Millis` is always a parameter.
+**Tech Stack:** Rust 2024, `notify` 8 (inotify), `serde`/`serde_json`, `anyhow`. The CLI is hand-rolled — no `clap`. No clock inside `fleet-core` — `now: Millis` is always a parameter.
 
 ---
 
@@ -15,7 +15,7 @@
 Phases 1 and 2 are written in parallel with this one. The **names and signatures** in [README.md](README.md) are canonical and fixed; the **module layout** is not. Every `use` statement below assumes the flattest plausible layout:
 
 - `fleet_core::{derive, escalate, Facts, Tracked, Thresholds, Effect, Row, …}` at the crate root. If Phase 1 placed them under `crate::state` / `crate::alert`, adjust the `use` path — do not rename anything.
-- `agent_fleet::discovery::{discover, SessionMeta}`, `agent_fleet::activity::ActivityReader`, `agent_fleet::process::{ProcessTree, ProcFs, FakeTree}`. If Phase 2 put `ProcessTree` in `discovery`, adjust the path.
+- `agent_fleet::discovery::{discover, SessionMeta}`, `agent_fleet::activity::ActivityReader`, `agent_fleet::proc::{ProcessTree, ProcFs, FakeTree}` — Phase 2 defines these in `agent-fleet/src/proc.rs`.
 
 If a `use` fails to resolve, fix the path. If a **name** fails to resolve, stop — that is a real contract break and Phase 1/2 must be corrected, not worked around.
 
@@ -842,7 +842,7 @@ Produces:  agent_fleet::watch::Watcher
 ```
 Consumes:  agent_fleet::discovery::{discover, SessionMeta}       (Phase 2)
            agent_fleet::activity::ActivityReader                 (Phase 2)
-           agent_fleet::process::{ProcessTree, ProcFs, FakeTree} (Phase 2)
+           agent_fleet::proc::{ProcessTree, ProcFs, FakeTree}    (Phase 2)
            fleet_core::{Roster, Facts, Effect, Thresholds}       (Task 1)
 
 Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 4 fills it in
@@ -965,7 +965,7 @@ Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 
       fn assemble_produces_facts_for_a_live_fixture_session() {
           let root = tmpdir("app-basic");
           let claude = fixture_claude(&root, 4242, "sid-1", "busy");
-          let tree = Box::new(FakeTree::with_live(4242, "777"));
+          let tree = Box::new(FakeTree::new().alive(4242, "777"));
 
           let mut app = App::with_parts(claude, th(), tree);
           let facts = app.assemble(None);
@@ -986,7 +986,7 @@ Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 
       fn tick_drives_the_roster_and_exposes_rows() {
           let root = tmpdir("app-tick");
           let claude = fixture_claude(&root, 4242, "sid-1", "busy");
-          let tree = Box::new(FakeTree::with_live(4242, "777"));
+          let tree = Box::new(FakeTree::new().alive(4242, "777"));
 
           let mut app = App::with_parts(claude, th(), tree);
           app.tick(10_000);
@@ -1003,7 +1003,7 @@ Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 
           // 2026-07-19 that produced the correction (spec 3).
           let root = tmpdir("app-waiting");
           let claude = fixture_session(&root, 7857, "sid-w", "waiting", Some("input needed"));
-          let tree = Box::new(FakeTree::with_live(7857, "777"));
+          let tree = Box::new(FakeTree::new().alive(7857, "777"));
 
           let mut app = App::with_parts(claude, th(), tree);
 
@@ -1039,7 +1039,7 @@ Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 
           let root = tmpdir("app-dead");
           let claude = fixture_claude(&root, 4242, "sid-1", "busy");
           // Same pid, different procStart: PID reuse, not our session.
-          let tree = Box::new(FakeTree::with_live(4242, "999"));
+          let tree = Box::new(FakeTree::new().alive(4242, "999"));
 
           let mut app = App::with_parts(claude, th(), tree);
           let facts = app.assemble(None);
@@ -1053,7 +1053,12 @@ Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 
           let root = tmpdir("app-focus");
           let claude = fixture_claude(&root, 4242, "sid-1", "idle");
           // claude 4242 -> bash 4200 -> konsole 4100
-          let tree = Box::new(FakeTree::with_chain(4242, "777", &[(4200, "bash"), (4100, "konsole")]));
+          let tree = Box::new(
+              FakeTree::new()
+                  .alive(4242, "777")
+                  .parent(4242, 4200, "bash")
+                  .parent(4200, 4100, "konsole"),
+          );
 
           let mut app = App::with_parts(claude, th(), tree);
 
@@ -1065,7 +1070,7 @@ Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 
   }
   ```
 
-  > `FakeTree::with_live` / `FakeTree::with_chain` are Phase 2's test double. If Phase 2 named its constructors differently, use whatever it provides — the requirement is only "a `ProcessTree` reporting the given pid live at procStart 777, with the given ancestor chain".
+  > `FakeTree` is Phase 2's test double, in `agent-fleet/src/proc.rs`. It is a **builder**: `FakeTree::new().alive(pid, proc_start).parent(child, parent, comm)`. Chain `.parent(..)` once per ancestor link, nearest first.
 
 - [ ] **Step 3: Run the tests and see them fail**
 
@@ -1086,7 +1091,7 @@ Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 
 
   use crate::activity::ActivityReader;
   use crate::discovery::discover;
-  use crate::process::{FakeTree, ProcFs, ProcessTree};
+  use crate::proc::{FakeTree, ProcFs, ProcessTree};
 
   /// The impure shell around the pure roster. Assembles `Vec<Facts>` from the
   /// filesystem, folds it through `Roster`, hands back effects.
@@ -1222,11 +1227,19 @@ The loop is: `watcher.wait(TICK_TIMEOUT)` -> assemble facts -> `roster.tick()` -
 
 Expect a `~ … Done -> Idle` line about a second after launch for every session that was already finished when you started. That is the cold-start seeding in Task 1 doing its job, not a bug: the first tick reports the honest `Done` with the alert seeded off, and the next tick settles it to `Idle` under rule 7.
 
-- [ ] **Step 1: Add clap**
+- [ ] **Step 1: Confirm no new dependency is needed**
+
+  The CLI is hand-rolled, not `clap`. Four subcommands and one global flag do not
+  justify a derive-macro dependency, and the README's canonical Tech Stack does not
+  list one. More importantly the flag Phase 5 adds, `--no-notify`, is **global**
+  rather than per-subcommand, and Phase 6 adds `panel --demo`; both extend the enum
+  and the parser defined here, so this is the shape every later phase builds on.
 
   ```bash
-  cd /home/fxxx/projects/agent-fleet && cargo add --package agent-fleet clap@4 --features derive
+  cd /home/fxxx/projects/agent-fleet && grep -c clap Cargo.toml agent-fleet/Cargo.toml
   ```
+
+  Expected: `0` for both. If `clap` is present, remove it — nothing in this plan uses it.
 
 - [ ] **Step 2: Write the failing tests for the pure rendering helpers**
 
@@ -1345,7 +1358,6 @@ Expect a `~ … Done -> Idle` line about a second after launch for every session
   use std::path::PathBuf;
   use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-  use clap::{Parser, Subcommand};
   use fleet_core::{Effect, Millis, Row, SessionId, SessionState};
 
   use agent_fleet::app::App;
@@ -1359,22 +1371,57 @@ Expect a `~ … Done -> Idle` line about a second after launch for every session
   /// loop must wake on its own or the alert never fires.
   const TICK_TIMEOUT: Duration = Duration::from_secs(1);
 
-  #[derive(Parser)]
-  #[command(name = "agent-fleet", version, about = "Track live Claude Code sessions")]
-  struct Cli {
-      #[command(subcommand)]
-      cmd: Cmd,
-  }
-
-  #[derive(Subcommand)]
-  enum Cmd {
+  /// The subcommands. Later phases extend this enum in place: Phase 4 adds
+  /// `Focus { pid }`, Phase 5 adds `Record { .. }`, Phase 6 adds `Panel { demo }`
+  /// and makes it the default. Keep the names -- they are user-facing.
+  #[derive(Debug, PartialEq, Eq)]
+  pub enum Command {
       /// Print every session state transition to stdout. Ctrl-C to stop.
       Watch,
+      Help,
   }
 
+  /// A parsed command line: the global flags, plus the subcommand.
+  ///
+  /// Global flags are split out here rather than repeated per subcommand because
+  /// Phase 5's `--no-notify` must work in either position.
+  #[derive(Debug, PartialEq, Eq)]
+  pub struct Invocation {
+      pub cmd: Command,
+  }
+
+  pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Invocation, String> {
+      let rest: Vec<String> = args.into_iter().collect();
+      let cmd = match rest.first().map(String::as_str) {
+          None | Some("watch") => Command::Watch,
+          Some("-h") | Some("--help") | Some("help") => Command::Help,
+          Some(other) => return Err(format!("unknown subcommand: {other}")),
+      };
+      Ok(Invocation { cmd })
+  }
+
+  const USAGE: &str = "\
+agent-fleet -- track live Claude Code sessions
+
+USAGE:
+    agent-fleet [SUBCOMMAND]
+
+SUBCOMMANDS:
+    watch    Print every session state transition to stdout (default)
+    help     Show this message
+";
+
   fn main() -> anyhow::Result<()> {
-      match Cli::parse().cmd {
-          Cmd::Watch => watch(),
+      match parse_args(std::env::args().skip(1)) {
+          Ok(Invocation { cmd: Command::Watch }) => watch(),
+          Ok(Invocation { cmd: Command::Help }) => {
+              print!("{USAGE}");
+              Ok(())
+          }
+          Err(msg) => {
+              eprintln!("agent-fleet: {msg}\n\n{USAGE}");
+              std::process::exit(2);
+          }
       }
   }
 
