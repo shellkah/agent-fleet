@@ -4,7 +4,7 @@
 
 **Goal:** Ship `agent-fleet watch` — a headless binary that tracks the user's real Claude Code sessions and prints every state transition to stdout, verifiable against reality before a single pixel renders. **This is the first end-to-end milestone.**
 
-**Architecture:** `Roster` folds Phase 1's pure `derive()` + `escalate()` over a `HashMap<SessionId, Tracked>` inside `fleet-core`. Everything else lives in `agent-fleet`: a debounced `notify` watcher, a byte-offset tail of the hook event log, and an `App::tick()` seam that assembles `Vec<Facts>` from Phase 2's readers and hands them to the roster. Phase 6's UI calls exactly that seam.
+**Architecture:** `Roster` folds Phase 1's pure `derive()` + `escalate()` over a `HashMap<SessionId, Tracked>` inside `fleet-core`. Everything else lives in `agent-fleet`: a debounced `notify` watcher over the **three** inputs — `sessions/`, `tasks/` and `projects/`, all of them under `~/.claude` — and an `App::tick()` seam that assembles `Vec<Facts>` from Phase 2's readers and hands them to the roster. There is no fourth input and no state directory of our own: hooks were cut, so `agent-fleet` reads `~/.claude`, writes nothing to it, and owns only `~/.config/agent-fleet/`. Phase 6's UI calls exactly that seam.
 
 **Tech Stack:** Rust 2024, `notify` 8 (inotify), `clap` 4 (derive), `serde`/`serde_json`, `anyhow`. No clock inside `fleet-core` — `now: Millis` is always a parameter.
 
@@ -43,6 +43,8 @@ Produces:  fleet_core::Roster (Default)
 
 `Roster` stays **pure**: no `std::fs`, no `std::time`, `now` is always a parameter.
 
+`tick` carries one piece of state beyond the map itself: whether it has ever run. On the **first** tick every session is seeded acknowledged (`acked_gen = attention_gen`) — spec §5 "Cold start" — so a backlog of long-finished sessions does not paint a wall of amber at launch. This cannot live in `derive`, which sees one session at a time and has no idea whether the roster is starting up.
+
 - [ ] **Step 1: Write the failing test for an empty roster and a first tick**
 
   Create `fleet-core/src/roster.rs` containing only the test module:
@@ -64,12 +66,14 @@ Produces:  fleet_core::Roster (Default)
               cwd: format!("/home/u/projects/{name}"),
               name: name.to_string(),
               disk_status: status,
+              // Only ever `Some` alongside `DiskStatus::Waiting`; the tests that
+              // care set it by hand.
+              waiting_for: None,
               status_updated_at: now,
               session_file_present: true,
               process_live: true,
               last_activity_at: now,
               step: "working".to_string(),
-              hook_events: Vec::new(),
               tab_focused: false,
           }
       }
@@ -119,6 +123,62 @@ Produces:  fleet_core::Roster (Default)
           r.tick(&f, &th(), 1_000);
           assert_eq!(r.rows(9_000)[0].elapsed_ms, 8_000);
       }
+
+      #[test]
+      fn the_first_tick_seeds_every_session_acknowledged() {
+          // Spec §5 "Cold start". Launching next to a backlog of sessions that
+          // finished hours ago must not paint an immediate wall of amber, and
+          // must not fire a notification thirty seconds later for work that was
+          // over before the panel existed. Attention is for changes observed
+          // *while watching*.
+          let mut r = Roster::default();
+          let backlog = vec![
+              facts("a", "alpha", DiskStatus::Idle, 1_000),
+              facts("b", "bravo", DiskStatus::Idle, 1_000),
+          ];
+
+          let effects = r.tick(&backlog, &th(), 1_000);
+          assert!(effects.is_empty());
+          assert_eq!(r.attention_count(), 0, "a backlog is not attention");
+          for row in r.rows(1_000) {
+              assert_eq!(
+                  row.state,
+                  SessionState::Done,
+                  "the derived state stays honest — only the alert is seeded away"
+              );
+              assert!(!row.show_alert, "and nothing is asking for you");
+          }
+
+          // Far past both escalate_after (30s) and renotify_after (300s).
+          let effects = r.tick(&backlog, &th(), 400_000);
+          assert!(effects.is_empty(), "a seeded ack must never escalate");
+          assert_eq!(r.attention_count(), 0);
+          for row in r.rows(400_000) {
+              assert_eq!(
+                  row.state,
+                  SessionState::Idle,
+                  "rule 7: finished and acknowledged settles to Idle on the next tick"
+              );
+          }
+
+          // The seeding is a launch-time concession, not a permanent gag. A
+          // session that finishes while we are watching alerts normally, because
+          // the transition bumps `attention_gen` past the seeded ack.
+          let mut world = backlog.clone();
+          world.push(facts("c", "charlie", DiskStatus::Busy, 401_000));
+          r.tick(&world, &th(), 401_000);
+
+          world[2].disk_status = DiskStatus::Idle;
+          r.tick(&world, &th(), 402_000);
+
+          assert_eq!(r.attention_count(), 1, "charlie finished under observation");
+          assert!(
+              r.rows(402_000)
+                  .iter()
+                  .any(|x| x.name == "charlie" && x.show_alert),
+              "only the session that changed while we watched asks for attention"
+          );
+      }
   }
   ```
 
@@ -166,10 +226,27 @@ Produces:  fleet_core::Roster (Default)
   #[derive(Default)]
   pub struct Roster {
       entries: HashMap<SessionId, Entry>,
+      /// False until the first `tick` has run. Drives the cold-start seeding
+      /// below, and is why `Roster` cannot simply be a bare `HashMap`.
+      started: bool,
   }
 
   impl Roster {
       pub fn tick(&mut self, facts: &[Facts], th: &Thresholds, now: Millis) -> Vec<Effect> {
+          // Spec §5 "Cold start". On the FIRST tick only, every session is seeded
+          // acknowledged. Starting the panel next to four sessions that finished
+          // hours ago would otherwise paint an immediate wall of amber and fire
+          // four notifications thirty seconds later, for work already finished.
+          // Attention is for changes observed *while watching*, never a backlog.
+          //
+          // It is a one-tick concession, not a permanent gag: anything that
+          // transitions afterwards bumps `attention_gen` past the seeded ack and
+          // alerts normally. The flag flips even when `facts` is empty — a roster
+          // that started with no sessions has still started, so the first session
+          // to appear after launch was genuinely observed arriving.
+          let cold_start = !self.started;
+          self.started = true;
+
           let mut effects = Vec::new();
 
           for f in facts {
@@ -177,7 +254,7 @@ Produces:  fleet_core::Roster (Default)
 
               // Focus-acknowledgment is an INPUT to derivation, not an output. A
               // focused tab acks the current generation *before* the rules run so
-              // that rule 6 (`Idle && acknowledged -> Idle`) can fire on this tick
+              // that rule 7 (`Idle && acknowledged -> Idle`) can fire on this tick
               // rather than one tick late.
               if f.tab_focused {
                   if let Some(p) = prev.as_mut() {
@@ -190,6 +267,13 @@ Produces:  fleet_core::Roster (Default)
                   self.entries.remove(&f.session_id);
                   continue;
               };
+
+              // Seed before `escalate` runs, so a backlog session never reaches
+              // the ladder at all. `derive` cannot do this itself: it sees one
+              // session and has no idea whether the roster is starting up.
+              if cold_start {
+                  t.acked_gen = Some(t.attention_gen);
+              }
 
               // Ack again after derivation so a generation bump on this very tick
               // is covered too: you are looking at the tab, so you have seen it.
@@ -273,12 +357,12 @@ Produces:  fleet_core::Roster (Default)
   cd /home/fxxx/projects/agent-fleet && cargo test -p fleet-core roster
   ```
 
-  Expected: `test result: ok. 4 passed; 0 failed`.
+  Expected: `test result: ok. 5 passed; 0 failed`.
 
 - [ ] **Step 5: Commit**
 
   ```bash
-  cd /home/fxxx/projects/agent-fleet && git add fleet-core/src/roster.rs fleet-core/src/lib.rs && git commit -m "Add Roster: stateful fold of derive/escalate over tracked sessions"
+  cd /home/fxxx/projects/agent-fleet && git add fleet-core/src/roster.rs fleet-core/src/lib.rs && git commit -m "Add Roster: stateful fold of derive/escalate, with cold-start ack seeding"
   ```
 
 ---
@@ -291,9 +375,11 @@ Produces:  fleet_core::Roster (Default)
 
 ```
 Consumes:  Roster::{tick, acknowledge, rows, attention_count}  (Task 1)
-Produces:  no new API — behavioural coverage of the four lifecycle paths:
+Produces:  no new API — behavioural coverage of the five lifecycle paths:
            appear / vanish-by-flag / vanish-by-absence / ack-by-click / ack-by-focus
 ```
+
+Every test here that needs a live alert raises it on the **second** tick or later. The first tick seeds every session acknowledged (Task 1, spec §5 "Cold start"), so a test that asserts `show_alert` off a first tick asserts nothing at all.
 
 - [ ] **Step 1: Write the failing lifecycle tests**
 
@@ -345,19 +431,26 @@ Produces:  no new API — behavioural coverage of the four lifecycle paths:
   #[test]
   fn acknowledge_silences_the_alert_without_changing_the_state() {
       let mut r = Roster::default();
-      let f = vec![facts("a", "alpha", DiskStatus::Idle, 1_000)];
-      r.tick(&f, &th(), 1_000);
+      let mut f = facts("a", "alpha", DiskStatus::Busy, 1_000);
 
-      assert_eq!(r.rows(1_000)[0].state, SessionState::Done);
+      // The first tick seeds every session acknowledged (cold start), so the
+      // alert under test has to be raised on a LATER tick — otherwise this
+      // asserts nothing.
+      r.tick(std::slice::from_ref(&f), &th(), 1_000);
+
+      f.disk_status = DiskStatus::Idle;
+      r.tick(std::slice::from_ref(&f), &th(), 2_000);
+
+      assert_eq!(r.rows(2_000)[0].state, SessionState::Done);
       assert_eq!(r.attention_count(), 1);
-      assert!(r.rows(1_000)[0].show_alert);
+      assert!(r.rows(2_000)[0].show_alert);
 
       r.acknowledge(&SessionId("a".to_string()));
 
       assert_eq!(r.attention_count(), 0);
-      assert!(!r.rows(1_000)[0].show_alert);
+      assert!(!r.rows(2_000)[0].show_alert);
       assert_eq!(
-          r.rows(1_000)[0].state,
+          r.rows(2_000)[0].state,
           SessionState::Done,
           "acking silences the alert; the derived state only changes on the next tick"
       );
@@ -373,18 +466,28 @@ Produces:  no new API — behavioural coverage of the four lifecycle paths:
   #[test]
   fn a_focused_tab_acknowledges_and_demotes_done_to_idle() {
       let mut r = Roster::default();
-      let mut f = facts("a", "alpha", DiskStatus::Idle, 1_000);
+      let mut f = facts("a", "alpha", DiskStatus::Busy, 1_000);
+
+      // Start Busy so the cold-start seeding on tick one is not what silences
+      // this — the focused tab has to be the thing that does the work.
       r.tick(std::slice::from_ref(&f), &th(), 1_000);
-      assert_eq!(r.rows(1_000)[0].state, SessionState::Done);
+
+      f.disk_status = DiskStatus::Idle;
+      r.tick(std::slice::from_ref(&f), &th(), 2_000);
+      assert_eq!(r.rows(2_000)[0].state, SessionState::Done);
+      assert!(
+          r.rows(2_000)[0].show_alert,
+          "a finish observed while watching genuinely alerts"
+      );
 
       // Phase 4 sets this from focused_pid(); Phase 3 sets it by hand.
       f.tab_focused = true;
-      r.tick(std::slice::from_ref(&f), &th(), 2_000);
+      r.tick(std::slice::from_ref(&f), &th(), 3_000);
 
       assert_eq!(
-          r.rows(2_000)[0].state,
+          r.rows(3_000)[0].state,
           SessionState::Idle,
-          "rule 6: Idle + acknowledged -> Idle, on the same tick the tab is focused"
+          "rule 7: Idle + acknowledged -> Idle, on the same tick the tab is focused"
       );
       assert_eq!(r.attention_count(), 0);
   }
@@ -392,10 +495,15 @@ Produces:  no new API — behavioural coverage of the four lifecycle paths:
   #[test]
   fn a_focused_tab_suppresses_the_escalation_effect() {
       let mut r = Roster::default();
-      let mut f = facts("a", "alpha", DiskStatus::Idle, 1_000);
+      let mut f = facts("a", "alpha", DiskStatus::Busy, 1_000);
+      r.tick(std::slice::from_ref(&f), &th(), 1_000);
+
+      // It finishes while you are looking straight at it.
+      f.disk_status = DiskStatus::Idle;
       f.tab_focused = true;
-      let effects = r.tick(std::slice::from_ref(&f), &th(), 1_000);
-      let effects_later = r.tick(std::slice::from_ref(&f), &th(), 100_000);
+      let effects = r.tick(std::slice::from_ref(&f), &th(), 2_000);
+      // Far past both rungs of the ladder.
+      let effects_later = r.tick(std::slice::from_ref(&f), &th(), 400_000);
 
       assert!(effects.is_empty());
       assert!(
@@ -407,12 +515,21 @@ Produces:  no new API — behavioural coverage of the four lifecycle paths:
   #[test]
   fn rows_are_sorted_alerting_first_then_alphabetically() {
       let mut r = Roster::default();
-      let zulu = facts("z", "zulu", DiskStatus::Idle, 1_000); // Done -> alerts
+      let mut zulu = facts("z", "zulu", DiskStatus::Busy, 1_000);
       let alpha = facts("a", "alpha", DiskStatus::Busy, 1_000); // Busy -> quiet
       let bravo = facts("b", "bravo", DiskStatus::Busy, 1_000); // Busy -> quiet
-      r.tick(&[alpha, bravo, zulu], &th(), 1_000);
+      r.tick(
+          &[alpha.clone(), bravo.clone(), zulu.clone()],
+          &th(),
+          1_000,
+      );
 
-      let names: Vec<String> = r.rows(1_000).into_iter().map(|x| x.name).collect();
+      // zulu finishes on a later tick, so the cold-start seeding does not silence
+      // it: it alerts, and an alerting row sorts above the quiet ones.
+      zulu.disk_status = DiskStatus::Idle;
+      r.tick(&[alpha, bravo, zulu], &th(), 2_000);
+
+      let names: Vec<String> = r.rows(2_000).into_iter().map(|x| x.name).collect();
       assert_eq!(
           names,
           vec!["zulu".to_string(), "alpha".to_string(), "bravo".to_string()]
@@ -427,7 +544,7 @@ Produces:  no new API — behavioural coverage of the four lifecycle paths:
   ```
 
   Expected failure: `a_focused_tab_acknowledges_and_demotes_done_to_idle` fails with
-  `assertion \`left == right\` failed: left: Done, right: Idle` **if** the pre-ack block was omitted or misordered. The other tests should already pass against the Task 1 implementation — that is fine and expected; they are lifecycle regression cover. If **all** eight pass immediately, verify by temporarily deleting the `if f.tab_focused` pre-ack block, re-running to confirm the focus test goes red, then restoring it.
+  `assertion \`left == right\` failed: left: Done, right: Idle` **if** the pre-ack block was omitted or misordered. The other tests should already pass against the Task 1 implementation — that is fine and expected; they are lifecycle regression cover. If **all eight new ones** pass immediately, verify by temporarily deleting the `if f.tab_focused` pre-ack block, re-running to confirm the focus test goes red, then restoring it.
 
 - [ ] **Step 3: Confirm green and run the whole core suite**
 
@@ -445,337 +562,16 @@ Produces:  no new API — behavioural coverage of the four lifecycle paths:
 
 ---
 
-### Task 3: `HookEventLog::drain()` — tailing `events.jsonl`
+### Task 3: ~~`HookEventLog::drain()` — tailing `events.jsonl`~~ — ✂ CUT, DO NOT BUILD
 
-**Files:** `agent-fleet/src/hooks/mod.rs`, `agent-fleet/src/hooks/log.rs`, `agent-fleet/src/lib.rs`
+**Hooks were cut from v1** — see spec §2 "Why hooks were cut". It built `HookEventLog::drain()` to tail `~/.local/state/agent-fleet/events.jsonl`. Nothing writes that file any more, and `Facts` has no `hook_events` field to fill.
 
-**Interfaces:**
-
-```
-Consumes:  fleet_core::{HookEvent, HookKind, SessionId, Millis}
-Produces:  agent_fleet::hooks::log::HookEventLog
-           HookEventLog::new(path: PathBuf) -> Self
-           HookEventLog::drain(&mut self) -> Vec<(SessionId, HookEvent)>
-           HookEventLog::path() -> PathBuf     // ~/.local/state/agent-fleet/events.jsonl
-
-Wire format (Phase 5's `install-hooks` MUST emit exactly this, one object per line):
-           {"session_id":"<uuid>","kind":"Notification"|"Stop","at":<epoch_millis>}
-```
-
-Same partial-line discipline as Phase 2's transcript reader: byte offset, complete lines only, reset to 0 if the file shrinks. Additionally truncates the file once fully consumed (spec §10 — the event file must not grow without bound).
-
-- [ ] **Step 1: Write the failing tests**
-
-  Create `agent-fleet/src/hooks/mod.rs`:
-
-  ```rust
-  pub mod log;
-  ```
-
-  Create `agent-fleet/src/hooks/log.rs` containing only the test module:
-
-  ```rust
-  #[cfg(test)]
-  mod tests {
-      use super::*;
-      use std::io::Write;
-
-      /// Unique temp dir without pulling in `tempfile`, matching the Phase 2
-      /// convention.
-      fn tmpdir(tag: &str) -> PathBuf {
-          let nanos = std::time::SystemTime::now()
-              .duration_since(std::time::UNIX_EPOCH)
-              .map(|d| d.as_nanos())
-              .unwrap_or(0);
-          let p = std::env::temp_dir().join(format!("agent-fleet-{tag}-{nanos}"));
-          std::fs::create_dir_all(&p).expect("temp dir");
-          p
-      }
-
-      fn append(path: &PathBuf, line: &str) {
-          let mut f = std::fs::OpenOptions::new()
-              .create(true)
-              .append(true)
-              .open(path)
-              .expect("open for append");
-          f.write_all(line.as_bytes()).expect("append");
-      }
-
-      #[test]
-      fn drain_on_a_missing_file_is_empty() {
-          let dir = tmpdir("hooks-missing");
-          let mut log = HookEventLog::new(dir.join("events.jsonl"));
-          assert!(log.drain().is_empty());
-      }
-
-      #[test]
-      fn drain_parses_both_hook_kinds() {
-          let dir = tmpdir("hooks-kinds");
-          let p = dir.join("events.jsonl");
-          append(&p, "{\"session_id\":\"s1\",\"kind\":\"Notification\",\"at\":100}\n");
-          append(&p, "{\"session_id\":\"s2\",\"kind\":\"Stop\",\"at\":200}\n");
-
-          let mut log = HookEventLog::new(p);
-          let got = log.drain();
-
-          assert_eq!(got.len(), 2);
-          assert_eq!(got[0].0, SessionId("s1".to_string()));
-          assert_eq!(got[0].1.kind, HookKind::Notification);
-          assert_eq!(got[0].1.at, 100);
-          assert_eq!(got[1].0, SessionId("s2".to_string()));
-          assert_eq!(got[1].1.kind, HookKind::Stop);
-          assert_eq!(got[1].1.at, 200);
-      }
-
-      #[test]
-      fn a_trailing_partial_line_is_left_for_the_next_drain() {
-          let dir = tmpdir("hooks-partial");
-          let p = dir.join("events.jsonl");
-          append(&p, "{\"session_id\":\"s1\",\"kind\":\"Stop\",\"at\":100}\n");
-          append(&p, "{\"session_id\":\"s2\",\"kind\":\"St"); // hook mid-write
-
-          let mut log = HookEventLog::new(p.clone());
-          let first = log.drain();
-          assert_eq!(first.len(), 1, "only the complete line is consumed");
-
-          append(&p, "op\",\"at\":200}\n"); // the writer finishes
-          let second = log.drain();
-          assert_eq!(second.len(), 1);
-          assert_eq!(second[0].0, SessionId("s2".to_string()));
-          assert_eq!(second[0].1.at, 200);
-      }
-
-      #[test]
-      fn a_second_drain_with_no_new_writes_is_empty() {
-          let dir = tmpdir("hooks-idempotent");
-          let p = dir.join("events.jsonl");
-          append(&p, "{\"session_id\":\"s1\",\"kind\":\"Stop\",\"at\":100}\n");
-
-          let mut log = HookEventLog::new(p);
-          assert_eq!(log.drain().len(), 1);
-          assert!(log.drain().is_empty());
-          assert!(log.drain().is_empty());
-      }
-
-      #[test]
-      fn malformed_and_unknown_lines_are_skipped_not_fatal() {
-          let dir = tmpdir("hooks-malformed");
-          let p = dir.join("events.jsonl");
-          append(&p, "not json at all\n");
-          append(&p, "{\"session_id\":\"s1\",\"kind\":\"PreToolUse\",\"at\":50}\n");
-          append(&p, "{\"session_id\":\"s2\",\"at\":60}\n");
-          append(&p, "{\"session_id\":\"s3\",\"kind\":\"Stop\"}\n");
-          append(&p, "\n");
-          append(&p, "{\"session_id\":\"s4\",\"kind\":\"Stop\",\"at\":70}\n");
-
-          let mut log = HookEventLog::new(p);
-          let got = log.drain();
-
-          assert_eq!(got.len(), 1, "only the one well-formed known-kind line survives");
-          assert_eq!(got[0].0, SessionId("s4".to_string()));
-      }
-
-      #[test]
-      fn the_file_is_truncated_once_fully_consumed() {
-          let dir = tmpdir("hooks-truncate");
-          let p = dir.join("events.jsonl");
-          append(&p, "{\"session_id\":\"s1\",\"kind\":\"Stop\",\"at\":100}\n");
-
-          let mut log = HookEventLog::new(p.clone());
-          assert_eq!(log.drain().len(), 1);
-
-          let len = std::fs::metadata(&p).expect("metadata").len();
-          assert_eq!(len, 0, "spec 10: truncate on read once fully consumed");
-
-          // And the offset must have been reset alongside it, or the next append
-          // would be read from beyond EOF.
-          append(&p, "{\"session_id\":\"s2\",\"kind\":\"Stop\",\"at\":200}\n");
-          let got = log.drain();
-          assert_eq!(got.len(), 1);
-          assert_eq!(got[0].0, SessionId("s2".to_string()));
-      }
-
-      #[test]
-      fn a_partial_line_prevents_truncation() {
-          let dir = tmpdir("hooks-no-truncate");
-          let p = dir.join("events.jsonl");
-          append(&p, "{\"session_id\":\"s1\",\"kind\":\"Stop\",\"at\":100}\n");
-          append(&p, "{\"session_id\":\"s2\",\"kind\":\"St");
-
-          let mut log = HookEventLog::new(p.clone());
-          assert_eq!(log.drain().len(), 1);
-
-          let len = std::fs::metadata(&p).expect("metadata").len();
-          assert!(len > 0, "truncating here would destroy the in-flight line");
-      }
-
-      #[test]
-      fn a_shrunken_file_resets_the_offset() {
-          let dir = tmpdir("hooks-shrink");
-          let p = dir.join("events.jsonl");
-          append(&p, "{\"session_id\":\"s1\",\"kind\":\"Stop\",\"at\":100}\n");
-          append(&p, "{\"session_id\":\"s2\",\"kind\":\"St"); // blocks truncation
-
-          let mut log = HookEventLog::new(p.clone());
-          assert_eq!(log.drain().len(), 1);
-
-          // Someone rotated the log out from under us.
-          std::fs::write(&p, "{\"session_id\":\"s9\",\"kind\":\"Notification\",\"at\":900}\n")
-              .expect("rotate");
-
-          let got = log.drain();
-          assert_eq!(got.len(), 1);
-          assert_eq!(got[0].0, SessionId("s9".to_string()));
-      }
-
-      #[test]
-      fn the_default_path_is_under_local_state() {
-          let p = HookEventLog::path();
-          assert!(p.ends_with(".local/state/agent-fleet/events.jsonl"), "{p:?}");
-      }
-  }
-  ```
-
-- [ ] **Step 2: Run the tests and see them fail**
-
-  ```bash
-  cd /home/fxxx/projects/agent-fleet && cargo test -p agent-fleet hooks
-  ```
-
-  Expected failure: `error[E0433]: failed to resolve: use of undeclared type 'HookEventLog'`, plus `cannot find type 'PathBuf' in this scope` — no implementation exists yet.
-
-- [ ] **Step 3: Implement `HookEventLog`**
-
-  Prepend to `agent-fleet/src/hooks/log.rs`, above the test module:
-
-  ```rust
-  use std::fs::{File, OpenOptions};
-  use std::io::{Read, Seek, SeekFrom};
-  use std::path::PathBuf;
-
-  use fleet_core::{HookEvent, HookKind, Millis, SessionId};
-  use serde::Deserialize;
-
-  /// One line of `events.jsonl`, exactly as the installed hooks write it.
-  /// Phase 5's `install-hooks` must emit this shape.
-  #[derive(Deserialize)]
-  struct Wire {
-      session_id: String,
-      kind: String,
-      at: Millis,
-  }
-
-  /// Byte-offset tail of the hook event log. Same partial-line discipline as the
-  /// transcript reader: complete lines only, offset advanced to the last newline,
-  /// reset to 0 if the file shrinks.
-  pub struct HookEventLog {
-      path: PathBuf,
-      offset: u64,
-  }
-
-  impl HookEventLog {
-      pub fn new(path: PathBuf) -> Self {
-          Self { path, offset: 0 }
-      }
-
-      pub fn path() -> PathBuf {
-          PathBuf::from(std::env::var("HOME").unwrap_or_default())
-              .join(".local/state/agent-fleet/events.jsonl")
-      }
-
-      /// Reads complete lines appended since the last call. Never fails: a
-      /// missing file means hooks are not installed, which is the normal case.
-      pub fn drain(&mut self) -> Vec<(SessionId, HookEvent)> {
-          let Ok(mut f) = File::open(&self.path) else {
-              return Vec::new();
-          };
-          let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-
-          // Rotated or truncated behind our back.
-          if len < self.offset {
-              self.offset = 0;
-          }
-          if len == self.offset {
-              return Vec::new();
-          }
-          if f.seek(SeekFrom::Start(self.offset)).is_err() {
-              return Vec::new();
-          }
-
-          let mut buf = String::new();
-          if f.read_to_string(&mut buf).is_err() {
-              // Non-UTF8 garbage. Skip past it rather than re-reading it forever.
-              self.offset = len;
-              return Vec::new();
-          }
-
-          // A hook may be appending right now and have written half a line.
-          // Leave it for the next drain.
-          let Some(last_nl) = buf.rfind('\n') else {
-              return Vec::new();
-          };
-          let complete = &buf[..=last_nl];
-          self.offset += complete.len() as u64;
-
-          let out: Vec<(SessionId, HookEvent)> = complete
-              .lines()
-              .filter(|l| !l.trim().is_empty())
-              .filter_map(|l| serde_json::from_str::<Wire>(l).ok())
-              .filter_map(|w| {
-                  let kind = match w.kind.as_str() {
-                      "Notification" => HookKind::Notification,
-                      "Stop" => HookKind::Stop,
-                      // Any other hook event type is not ours to interpret.
-                      _ => return None,
-                  };
-                  Some((SessionId(w.session_id), HookEvent { kind, at: w.at }))
-              })
-              .collect();
-
-          self.truncate_if_consumed();
-          out
-      }
-
-      /// Spec 10: truncate once fully consumed so the file cannot grow without
-      /// bound. Only safe when nothing is left over — a trailing partial line
-      /// must survive to the next drain.
-      fn truncate_if_consumed(&mut self) {
-          let Ok(f) = OpenOptions::new().write(true).open(&self.path) else {
-              return;
-          };
-          let Ok(meta) = f.metadata() else { return };
-          // Re-check under the fresh handle: a hook may have appended between our
-          // read and now, in which case truncating would lose that event.
-          if meta.len() == self.offset && f.set_len(0).is_ok() {
-              self.offset = 0;
-          }
-      }
-  }
-  ```
-
-  Register the module in `agent-fleet/src/lib.rs` (create the file with just this line if Phase 2 did not):
-
-  ```rust
-  pub mod hooks;
-  ```
-
-- [ ] **Step 4: Run the tests and see them pass**
-
-  ```bash
-  cd /home/fxxx/projects/agent-fleet && cargo test -p agent-fleet hooks
-  ```
-
-  Expected: `test result: ok. 9 passed; 0 failed`.
-
-- [ ] **Step 5: Commit**
-
-  ```bash
-  cd /home/fxxx/projects/agent-fleet && git add agent-fleet/src/hooks agent-fleet/src/lib.rs && git commit -m "Add HookEventLog: byte-offset tail of events.jsonl with truncate-on-consume"
-  ```
+Numbering is left intact so cross-references in neighbouring tasks still resolve.
+Skip to Task 4.
 
 ---
 
-### Task 4: `Watcher` — debounced inotify over the four sources
+### Task 4: `Watcher` — debounced inotify over the three sources
 
 **Files:** `agent-fleet/Cargo.toml`, `agent-fleet/src/watch.rs`, `agent-fleet/src/lib.rs`
 
@@ -784,10 +580,12 @@ Same partial-line discipline as Phase 2's transcript reader: byte offset, comple
 ```
 Consumes:  notify::{recommended_watcher, RecommendedWatcher, RecursiveMode, Watcher as _}
 Produces:  agent_fleet::watch::Watcher
-           Watcher::new(claude_dir: &Path, state_dir: &Path) -> anyhow::Result<Self>
+           Watcher::new(claude_dir: &Path) -> anyhow::Result<Self>
            Watcher::wait(&self, timeout: std::time::Duration) -> bool
            agent_fleet::watch::DEBOUNCE: Duration   // 150ms
 ```
+
+`agent-fleet` has no state directory of its own: nothing is ever written under `~/.claude`, and the only path the process owns is `~/.config/agent-fleet/`. So the watcher takes exactly one path, watches exactly three sources beneath it — `sessions/`, `tasks/`, `projects/` — and creates nothing.
 
 - [ ] **Step 1: Add the `notify` dependency**
 
@@ -826,13 +624,32 @@ Produces:  agent_fleet::watch::Watcher
       fn new_succeeds_when_the_optional_claude_subdirs_are_missing() {
           let root = tmpdir("watch-bare");
           let claude = root.join(".claude");
-          let state = root.join("state");
           std::fs::create_dir_all(&claude).expect("claude dir");
 
           // No sessions/, tasks/ or projects/ at all — a fresh install.
-          let w = Watcher::new(&claude, &state);
+          let w = Watcher::new(&claude);
           assert!(w.is_ok(), "a missing source costs fidelity, never startup");
-          assert!(state.is_dir(), "the state dir is created so it can be watched");
+      }
+
+      #[test]
+      fn new_creates_nothing_on_disk() {
+          let root = tmpdir("watch-readonly");
+          let claude = root.join(".claude");
+          std::fs::create_dir_all(claude.join("sessions")).expect("sessions dir");
+
+          let _w = Watcher::new(&claude).expect("watcher");
+
+          let mut entries: Vec<String> = std::fs::read_dir(&claude)
+              .expect("read claude dir")
+              .flatten()
+              .map(|e| e.file_name().to_string_lossy().into_owned())
+              .collect();
+          entries.sort();
+          assert_eq!(
+              entries,
+              vec!["sessions".to_string()],
+              "agent-fleet is read-only on ~/.claude and keeps no state dir"
+          );
       }
 
       #[test]
@@ -841,7 +658,7 @@ Produces:  agent_fleet::watch::Watcher
           let claude = root.join(".claude");
           std::fs::create_dir_all(claude.join("sessions")).expect("sessions dir");
 
-          let w = Watcher::new(&claude, &root.join("state")).expect("watcher");
+          let w = Watcher::new(&claude).expect("watcher");
           assert!(!w.wait(Duration::from_millis(300)));
       }
 
@@ -852,23 +669,23 @@ Produces:  agent_fleet::watch::Watcher
           let sessions = claude.join("sessions");
           std::fs::create_dir_all(&sessions).expect("sessions dir");
 
-          let w = Watcher::new(&claude, &root.join("state")).expect("watcher");
+          let w = Watcher::new(&claude).expect("watcher");
           std::fs::write(sessions.join("999.json"), "{}").expect("write");
 
           assert!(w.wait(Duration::from_secs(3)));
       }
 
       #[test]
-      fn wait_returns_true_when_the_hook_event_file_appears() {
-          let root = tmpdir("watch-hooks");
+      fn wait_returns_true_after_a_transcript_is_appended() {
+          let root = tmpdir("watch-transcript");
           let claude = root.join(".claude");
-          let state = root.join("state");
-          std::fs::create_dir_all(claude.join("sessions")).expect("sessions dir");
+          let projects = claude.join("projects").join("-home-u-proj");
+          std::fs::create_dir_all(&projects).expect("projects dir");
 
-          let w = Watcher::new(&claude, &state).expect("watcher");
-          std::fs::write(state.join("events.jsonl"), "{}\n").expect("write");
+          let w = Watcher::new(&claude).expect("watcher");
+          std::fs::write(projects.join("s.jsonl"), "{}\n").expect("write");
 
-          assert!(w.wait(Duration::from_secs(3)));
+          assert!(w.wait(Duration::from_secs(3)), "projects/ is watched recursively");
       }
 
       #[test]
@@ -880,7 +697,7 @@ Produces:  agent_fleet::watch::Watcher
           std::fs::create_dir_all(claude.join("sessions")).expect("sessions dir");
           std::fs::create_dir_all(claude.join("tasks")).expect("tasks dir");
 
-          let w = Watcher::new(&claude, &root.join("state")).expect("watcher");
+          let w = Watcher::new(&claude).expect("watcher");
 
           // One Claude Code turn: session file, task file and transcript all
           // rewritten within a few milliseconds of each other.
@@ -914,7 +731,7 @@ Produces:  agent_fleet::watch::Watcher
   cd /home/fxxx/projects/agent-fleet && cargo test -p agent-fleet watch
   ```
 
-  Expected failure: `error[E0433]: failed to resolve: use of undeclared type 'Watcher'` and `cannot find type 'Duration' in this scope`.
+  Expected failure: `error[E0433]: failed to resolve: use of undeclared type 'Watcher'`, and the same error for `Duration` — the module has tests but no implementation.
 
 - [ ] **Step 4: Implement `Watcher`**
 
@@ -941,12 +758,10 @@ Produces:  agent_fleet::watch::Watcher
   }
 
   impl Watcher {
-      pub fn new(claude_dir: &Path, state_dir: &Path) -> anyhow::Result<Self> {
-          // We are read-only on ~/.claude, but ~/.local/state/agent-fleet is ours
-          // and must exist before it can be watched.
-          std::fs::create_dir_all(state_dir)
-              .with_context(|| format!("creating state dir {}", state_dir.display()))?;
-
+      /// Watches the three sources under `claude_dir`. Creates nothing and opens
+      /// nothing for writing: `~/.claude` belongs to another program, and
+      /// `agent-fleet` keeps no state directory of its own.
+      pub fn new(claude_dir: &Path) -> anyhow::Result<Self> {
           let (tx, rx) = channel();
           let mut inner = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
               if res.is_ok() {
@@ -959,7 +774,8 @@ Produces:  agent_fleet::watch::Watcher
 
           // `tasks/` and `projects/` do not exist on a fresh install, and
           // `sessions/` disappears when the last session exits. A missing source
-          // costs fidelity, never startup.
+          // costs fidelity, never startup: the loop's own TICK_TIMEOUT still
+          // fires, so a watcher watching nothing degrades to a poll loop.
           for dir in [
               claude_dir.join("sessions"),
               claude_dir.join("tasks"),
@@ -969,12 +785,6 @@ Produces:  agent_fleet::watch::Watcher
                   let _ = inner.watch(&dir, RecursiveMode::Recursive);
               }
           }
-
-          // The hook event file is watched through its parent directory: it may
-          // not exist yet, and it is recreated after every truncation.
-          inner
-              .watch(state_dir, RecursiveMode::NonRecursive)
-              .with_context(|| format!("watching {}", state_dir.display()))?;
 
           Ok(Self { rx, _inner: inner })
       }
@@ -1013,12 +823,12 @@ Produces:  agent_fleet::watch::Watcher
   cd /home/fxxx/projects/agent-fleet && cargo test -p agent-fleet watch -- --test-threads=1
   ```
 
-  Expected: `test result: ok. 5 passed; 0 failed`. `--test-threads=1` keeps the timing-sensitive coalescing test off a loaded scheduler. If `a_burst_of_writes_coalesces_into_a_single_wakeup` is flaky on a busy machine, that is a real signal that DEBOUNCE is too short for this host — raise it to 250ms rather than weakening the assertion.
+  Expected: `test result: ok. 6 passed; 0 failed`. `--test-threads=1` keeps the timing-sensitive coalescing test off a loaded scheduler. If `a_burst_of_writes_coalesces_into_a_single_wakeup` is flaky on a busy machine, that is a real signal that DEBOUNCE is too short for this host — raise it to 250ms rather than weakening the assertion.
 
 - [ ] **Step 6: Commit**
 
   ```bash
-  cd /home/fxxx/projects/agent-fleet && git add agent-fleet/Cargo.toml agent-fleet/src/watch.rs agent-fleet/src/lib.rs Cargo.lock && git commit -m "Add Watcher: debounced inotify over sessions, tasks, projects and the hook log"
+  cd /home/fxxx/projects/agent-fleet && git add agent-fleet/Cargo.toml agent-fleet/src/watch.rs agent-fleet/src/lib.rs Cargo.lock && git commit -m "Add Watcher: debounced inotify over sessions, tasks and projects"
   ```
 
 ---
@@ -1033,18 +843,19 @@ Produces:  agent_fleet::watch::Watcher
 Consumes:  agent_fleet::discovery::{discover, SessionMeta}       (Phase 2)
            agent_fleet::activity::ActivityReader                 (Phase 2)
            agent_fleet::process::{ProcessTree, ProcFs, FakeTree} (Phase 2)
-           agent_fleet::hooks::log::HookEventLog                 (Task 3)
            fleet_core::{Roster, Facts, Effect, Thresholds}       (Task 1)
 
 Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 4 fills it in
            agent_fleet::app::App
            App::new(claude_dir: PathBuf, th: Thresholds) -> Self
            App::with_parts(claude_dir: PathBuf, th: Thresholds,
-                           tree: Box<dyn ProcessTree>, events: PathBuf) -> Self
+                           tree: Box<dyn ProcessTree>) -> Self
            App::assemble(&mut self, focused: Option<u32>) -> Vec<Facts>
            App::tick(&mut self, now: Millis) -> Vec<Effect>
            App::roster: Roster    (pub field — Phase 6 reads rows() from it)
 ```
+
+`assemble` has exactly two inputs — the filesystem and the focused pid — and carries nothing between calls but `ActivityReader`'s byte offsets. There is no second stream to drain and no arrival-order to reconcile, so every field of `Facts` is a pure function of what `~/.claude` says right now. `waiting_for` is the one new thread to pull through: `discover` parses `waitingFor` into `SessionMeta`, `assemble` copies it into `Facts`, and rule 3 turns the pair (`disk_status == Waiting`, `waiting_for`) into a `Blocked` row with a ready-made step string.
 
 - [ ] **Step 1: Create the `focused_pid()` stub — the Phase 4 wire-up point**
 
@@ -1097,7 +908,7 @@ Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 
   #[cfg(test)]
   mod tests {
       use super::*;
-      use fleet_core::SessionState;
+      use fleet_core::{DiskStatus, SessionId, SessionState};
 
       fn tmpdir(tag: &str) -> PathBuf {
           let nanos = std::time::SystemTime::now()
@@ -1115,18 +926,35 @@ Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 
 
       /// Writes a minimal but realistic `~/.claude` tree with one session.
       fn fixture_claude(root: &PathBuf, pid: u32, sid: &str, status: &str) -> PathBuf {
+          fixture_session(root, pid, sid, status, None)
+      }
+
+      /// As `fixture_claude`, plus the `waitingFor` reason Claude Code writes
+      /// beside `"status":"waiting"`. Emitted as a raw JSON field rather than
+      /// through a struct so the reader sees exactly what the real writer emits.
+      fn fixture_session(
+          root: &PathBuf,
+          pid: u32,
+          sid: &str,
+          status: &str,
+          waiting_for: Option<&str>,
+      ) -> PathBuf {
           let claude = root.join(".claude");
           std::fs::create_dir_all(claude.join("sessions")).expect("sessions dir");
           std::fs::create_dir_all(claude.join("tasks").join(sid)).expect("tasks dir");
           std::fs::create_dir_all(claude.join("projects").join("-home-u-proj"))
               .expect("projects dir");
+          let waiting = match waiting_for {
+              Some(w) => format!(",\"waitingFor\":\"{w}\""),
+              None => String::new(),
+          };
           std::fs::write(
               claude.join("sessions").join(format!("{pid}.json")),
               format!(
                   "{{\"pid\":{pid},\"sessionId\":\"{sid}\",\"cwd\":\"/home/u/proj\",\
                     \"startedAt\":1000,\"procStart\":\"777\",\"version\":\"2.1.215\",\
                     \"kind\":\"interactive\",\"name\":\"proj-1a\",\"status\":\"{status}\",\
-                    \"updatedAt\":2000,\"statusUpdatedAt\":2000}}"
+                    \"updatedAt\":2000,\"statusUpdatedAt\":2000{waiting}}}"
               ),
           )
           .expect("session file");
@@ -1139,7 +967,7 @@ Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 
           let claude = fixture_claude(&root, 4242, "sid-1", "busy");
           let tree = Box::new(FakeTree::with_live(4242, "777"));
 
-          let mut app = App::with_parts(claude, th(), tree, root.join("events.jsonl"));
+          let mut app = App::with_parts(claude, th(), tree);
           let facts = app.assemble(None);
 
           assert_eq!(facts.len(), 1);
@@ -1147,6 +975,8 @@ Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 
           assert_eq!(facts[0].session_id, SessionId("sid-1".to_string()));
           assert_eq!(facts[0].name, "proj-1a");
           assert_eq!(facts[0].cwd, "/home/u/proj");
+          assert_eq!(facts[0].disk_status, DiskStatus::Busy);
+          assert_eq!(facts[0].waiting_for, None, "a busy session waits for nothing");
           assert!(facts[0].session_file_present);
           assert!(facts[0].process_live);
           assert!(!facts[0].tab_focused, "focused_pid() is None in Phase 3");
@@ -1158,7 +988,7 @@ Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 
           let claude = fixture_claude(&root, 4242, "sid-1", "busy");
           let tree = Box::new(FakeTree::with_live(4242, "777"));
 
-          let mut app = App::with_parts(claude, th(), tree, root.join("events.jsonl"));
+          let mut app = App::with_parts(claude, th(), tree);
           app.tick(10_000);
 
           let rows = app.roster.rows(10_000);
@@ -1167,30 +997,41 @@ Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 
       }
 
       #[test]
-      fn hook_events_are_grouped_by_session_and_sorted_chronologically() {
-          let root = tmpdir("app-hooks");
-          let claude = fixture_claude(&root, 4242, "sid-1", "busy");
-          let events = root.join("events.jsonl");
+      fn a_waiting_session_is_blocked_and_stays_blocked() {
+          // The end-to-end check on rule 3, from bytes on disk to a rendered
+          // state. pid 7857 / "input needed" is the real session observed on
+          // 2026-07-19 that produced the correction (spec 3).
+          let root = tmpdir("app-waiting");
+          let claude = fixture_session(&root, 7857, "sid-w", "waiting", Some("input needed"));
+          let tree = Box::new(FakeTree::with_live(7857, "777"));
 
-          // Deliberately out of time order in the file: two hooks can race.
-          std::fs::write(
-              &events,
-              "{\"session_id\":\"sid-1\",\"kind\":\"Stop\",\"at\":900}\n\
-               {\"session_id\":\"sid-1\",\"kind\":\"Notification\",\"at\":800}\n\
-               {\"session_id\":\"other\",\"kind\":\"Stop\",\"at\":700}\n",
-          )
-          .expect("events");
+          let mut app = App::with_parts(claude, th(), tree);
 
-          let tree = Box::new(FakeTree::with_live(4242, "777"));
-          let mut app = App::with_parts(claude, th(), tree, events);
           let facts = app.assemble(None);
-
           assert_eq!(facts.len(), 1);
-          let evs = &facts[0].hook_events;
-          assert_eq!(evs.len(), 2, "events for unknown sessions are discarded");
-          assert_eq!(evs[0].at, 800, "rule 3 resolves by recency, so order matters");
-          assert_eq!(evs[1].at, 900);
-          assert_eq!(evs[1].kind, HookKind::Stop);
+          assert_eq!(facts[0].disk_status, DiskStatus::Waiting);
+          assert_eq!(
+              facts[0].waiting_for.as_deref(),
+              Some("input needed"),
+              "waitingFor must survive the trip: it is the step text of a Blocked row"
+          );
+
+          // Rule 3: `disk_status == Waiting` -> Blocked, read straight off the file.
+          app.tick(10_000);
+          assert_eq!(app.roster.rows(10_000)[0].state, SessionState::Blocked);
+
+          // ...and Blocked is STABLE. Nothing on disk changed and no activity
+          // landed, so this second identical tick is far past stall_after
+          // (180s) — yet rule 3 outranks the stall rule for exactly as long as
+          // Claude is actually waiting. Keying the rule to the file rather than
+          // to a one-shot event is what buys that: an event is consumed once,
+          // so the tick after it would fall straight through to the stall rule.
+          app.tick(200_000);
+          assert_eq!(
+              app.roster.rows(200_000)[0].state,
+              SessionState::Blocked,
+              "a second identical tick must still be Blocked, not Stalled"
+          );
       }
 
       #[test]
@@ -1200,7 +1041,7 @@ Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 
           // Same pid, different procStart: PID reuse, not our session.
           let tree = Box::new(FakeTree::with_live(4242, "999"));
 
-          let mut app = App::with_parts(claude, th(), tree, root.join("events.jsonl"));
+          let mut app = App::with_parts(claude, th(), tree);
           let facts = app.assemble(None);
 
           assert_eq!(facts.len(), 1);
@@ -1214,7 +1055,7 @@ Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 
           // claude 4242 -> bash 4200 -> konsole 4100
           let tree = Box::new(FakeTree::with_chain(4242, "777", &[(4200, "bash"), (4100, "konsole")]));
 
-          let mut app = App::with_parts(claude, th(), tree, root.join("events.jsonl"));
+          let mut app = App::with_parts(claude, th(), tree);
 
           assert!(!app.assemble(None)[0].tab_focused, "nothing focused");
           assert!(!app.assemble(Some(5555))[0].tab_focused, "an unrelated window");
@@ -1224,7 +1065,7 @@ Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 
   }
   ```
 
-  > `FakeTree::with_live` / `FakeTree::with_chain` are Phase 2's test double. If Phase 2 named its constructors differently, use whatever it provides — the requirement is only "a `ProcessTree` reporting pid 4242 live at procStart 777 with the given ancestor chain".
+  > `FakeTree::with_live` / `FakeTree::with_chain` are Phase 2's test double. If Phase 2 named its constructors differently, use whatever it provides — the requirement is only "a `ProcessTree` reporting the given pid live at procStart 777, with the given ancestor chain".
 
 - [ ] **Step 3: Run the tests and see them fail**
 
@@ -1232,25 +1073,23 @@ Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 
   cd /home/fxxx/projects/agent-fleet && cargo test -p agent-fleet app
   ```
 
-  Expected failure: `error[E0433]: failed to resolve: use of undeclared type 'App'`.
+  Expected failure: `error[E0433]: failed to resolve: use of undeclared type 'App'` (plus `cannot find type 'PathBuf' in this scope` and `cannot find type 'Thresholds' in this scope` from the test helpers) — the module has tests but no implementation.
 
 - [ ] **Step 4: Implement `App`**
 
   Prepend to `agent-fleet/src/app.rs`, above the test module:
 
   ```rust
-  use std::collections::HashMap;
   use std::path::PathBuf;
 
-  use fleet_core::{Effect, Facts, HookEvent, HookKind, Millis, Roster, SessionId, Thresholds};
+  use fleet_core::{Effect, Facts, Millis, Roster, Thresholds};
 
   use crate::activity::ActivityReader;
   use crate::discovery::discover;
-  use crate::hooks::log::HookEventLog;
   use crate::process::{FakeTree, ProcFs, ProcessTree};
 
   /// The impure shell around the pure roster. Assembles `Vec<Facts>` from the
-  /// filesystem plus the hook log, folds it through `Roster`, hands back effects.
+  /// filesystem, folds it through `Roster`, hands back effects.
   ///
   /// This is the seam Phase 6's UI calls: `app.tick(now)` once per frame, then
   /// `app.roster.rows(now)` to render.
@@ -1258,26 +1097,24 @@ Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 
       claude_dir: PathBuf,
       tree: Box<dyn ProcessTree>,
       activity: ActivityReader,
-      hooks: HookEventLog,
       th: Thresholds,
       pub roster: Roster,
   }
 
   impl App {
       pub fn new(claude_dir: PathBuf, th: Thresholds) -> Self {
-          Self::with_parts(claude_dir, th, Box::new(ProcFs), HookEventLog::path())
+          Self::with_parts(claude_dir, th, Box::new(ProcFs))
       }
 
-      /// Test seam: inject the process tree and the event-log path.
+      /// Test seam: inject the process tree. Everything else a tick touches is
+      /// reachable from `claude_dir`.
       pub fn with_parts(
           claude_dir: PathBuf,
           th: Thresholds,
           tree: Box<dyn ProcessTree>,
-          events: PathBuf,
       ) -> Self {
           Self {
               activity: ActivityReader::new(claude_dir.clone()),
-              hooks: HookEventLog::new(events),
               claude_dir,
               tree,
               th,
@@ -1295,17 +1132,6 @@ Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 
       /// The impure half of a tick, split out so it can be driven with an
       /// injected `focused` pid and recorded by `agent-fleet record`.
       pub fn assemble(&mut self, focused: Option<u32>) -> Vec<Facts> {
-          // Hook events arrive interleaved and must be grouped by session and
-          // ordered by time: transition rule 3 resolves by recency, and two hooks
-          // landing inside one tick is ordinary.
-          let mut by_session: HashMap<SessionId, Vec<HookEvent>> = HashMap::new();
-          for (id, ev) in self.hooks.drain() {
-              by_session.entry(id).or_default().push(ev);
-          }
-          for evs in by_session.values_mut() {
-              evs.sort_by_key(|e| e.at);
-          }
-
           let metas = discover(&self.claude_dir, self.tree.as_ref());
           let mut out = Vec::with_capacity(metas.len());
           for meta in &metas {
@@ -1316,6 +1142,10 @@ Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 
                   cwd: meta.cwd.to_string_lossy().into_owned(),
                   name: meta.name.clone(),
                   disk_status: meta.status,
+                  // Rule 3 reads `disk_status` for the state and this for the
+                  // reason, so it must arrive verbatim: it is the step text a
+                  // Blocked row displays. `None` for every other status.
+                  waiting_for: meta.waiting_for.clone(),
                   status_updated_at: meta.status_updated_at,
                   // `discover` only returns sessions whose file it just read, so
                   // this is always true here. Rule 1 fires instead through the
@@ -1328,7 +1158,6 @@ Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 
                   // file itself for a session that uses neither.
                   last_activity_at: act.last_at.max(meta.updated_at),
                   step: act.step.clone(),
-                  hook_events: by_session.remove(&meta.session_id).unwrap_or_default(),
                   tab_focused: self.is_tab_focused(meta.pid, focused),
               });
           }
@@ -1362,12 +1191,12 @@ Produces:  agent_fleet::focus::focused_pid() -> Option<u32>      // stub, Phase 
   cd /home/fxxx/projects/agent-fleet && cargo test -p agent-fleet && cargo clippy --workspace -- -D warnings
   ```
 
-  Expected: all `app`, `focus`, `hooks` and `watch` tests pass; clippy clean.
+  Expected: the 5 `app` tests, the 1 `focus` test and the 6 `watch` tests all pass; clippy clean.
 
 - [ ] **Step 6: Commit**
 
   ```bash
-  cd /home/fxxx/projects/agent-fleet && git add agent-fleet/src/app.rs agent-fleet/src/focus.rs agent-fleet/src/lib.rs && git commit -m "Add App::tick seam assembling Facts from discovery, activity, hooks and focus"
+  cd /home/fxxx/projects/agent-fleet && git add agent-fleet/src/app.rs agent-fleet/src/focus.rs agent-fleet/src/lib.rs && git commit -m "Add App::tick seam assembling Facts from discovery, activity and focus"
   ```
 
 ---
@@ -1388,6 +1217,10 @@ Produces:  binary `agent-fleet` with subcommand `watch`
 ```
 
 The loop is: `watcher.wait(TICK_TIMEOUT)` -> assemble facts -> `roster.tick()` -> print. **The timeout must fire even with no filesystem events**, because `Stalled` and both escalation timers are time-based, not event-based: a session that goes quiet produces no inotify event at all.
+
+`Watcher::new` takes **one** argument. There is no state directory and no `state_dir()` helper: hooks were cut, `~/.claude` is the only thing this process reads, and `~/.config/agent-fleet/` — owned by `Config` — is the only thing it writes.
+
+Expect a `~ … Done -> Idle` line about a second after launch for every session that was already finished when you started. That is the cold-start seeding in Task 1 doing its job, not a bug: the first tick reports the honest `Done` with the alert seeded off, and the next tick settles it to `Idle` under rule 7.
 
 - [ ] **Step 1: Add clap**
 
@@ -1560,19 +1393,17 @@ The loop is: `watcher.wait(TICK_TIMEOUT)` -> assemble facts -> `roster.tick()` -
       home().join(".claude")
   }
 
-  fn state_dir() -> PathBuf {
-      home().join(".local/state/agent-fleet")
-  }
-
   fn watch() -> anyhow::Result<()> {
       let cfg = Config::load();
       let claude = claude_dir();
-      let state = state_dir();
 
       println!("agent-fleet watch  --  {}  (times are UTC)", claude.display());
       println!("  +  appeared      ~  transitioned      -  disappeared      !  alert escalated");
 
-      let watcher = Watcher::new(&claude, &state)?;
+      // One path in, and nothing created. `~/.claude` is the only input there is:
+      // hooks were cut, so there is no second stream and no state directory of
+      // our own to point anything at.
+      let watcher = Watcher::new(&claude)?;
       let mut app = App::new(claude, cfg.thresholds());
       let mut prev: HashMap<SessionId, SessionState> = HashMap::new();
 
@@ -1692,9 +1523,9 @@ The loop is: `watcher.wait(TICK_TIMEOUT)` -> assemble facts -> `roster.tick()` -
 **Interfaces:**
 
 ```
-Consumes:  fleet_core::{Facts, DiskStatus, HookEvent, HookKind, SessionId, Millis}
+Consumes:  fleet_core::{Facts, DiskStatus, SessionId, Millis}
            agent_fleet::app::App::assemble
-Produces:  agent_fleet::record::{Fixture, Frame, RecordedFacts, RecordedHook, Recorder}
+Produces:  agent_fleet::record::{Fixture, Frame, RecordedFacts, Recorder}
            RecordedFacts::to_facts(&self) -> Facts
            RecordedFacts::from_facts(f: &Facts, raw_status: String,
                                      raw_waiting_for: Option<String>) -> Self
@@ -1705,10 +1536,12 @@ Produces:  agent_fleet::record::{Fixture, Frame, RecordedFacts, RecordedHook, Re
            binary subcommand `record --out <file> --seconds <n>`
 ```
 
+The recorder captures **session-file state only** — `~/.claude/sessions/<pid>.json` plus the liveness check, resolved into `Facts` by `App::assemble`. That is the whole of v1's input; there is no second source to record.
+
 Two design points that matter:
 
-1. **A frame carries every session seen at that instant**, not one session. A flat `Vec<(Millis, Facts)>` cannot express *"this session is no longer there"*, and session disappearance is one of the behaviours under test.
-2. **`RecordedFacts` carries `raw_status` and `raw_waiting_for` verbatim.** `SessionMeta.status` has already been coerced into `DiskStatus`, so an unrecognised value on disk would vanish without trace — and that is exactly what the replay test hunts. This is not hypothetical: the `waiting` value was found this way, and it changed the design (spec §3 "Correction"). The recorder therefore re-reads `status` and `waitingFor` out of the session file as plain strings.
+1. **A frame carries every session seen at that instant**, not one session. A flat `Vec<(Millis, Facts)>` cannot express *"this session is no longer there"*, and session disappearance is one of the behaviours under test (rule 1).
+2. **`RecordedFacts` carries `raw_status` and `raw_waiting_for` verbatim, alongside the parsed `DiskStatus`.** `SessionMeta.status` has already been coerced into `DiskStatus`, so an unrecognised value on disk would vanish without trace — and that is exactly what the replay test hunts. This is not hypothetical: `waiting` was found this way, and finding it deleted a whole subsystem from the design (spec §3 "Correction"). The recorder therefore re-reads `status` and `waitingFor` out of the session file as plain strings and stores them next to the parsed values. Those two strings are the drift canary's only input.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1727,14 +1560,26 @@ Two design points that matter:
               name: "proj-1a".to_string(),
               disk_status: "Busy".to_string(),
               raw_status: "busy".to_string(),
+              waiting_for: None,
               raw_waiting_for: None,
               status_updated_at: 2_000,
               session_file_present: true,
               process_live: true,
               last_activity_at: 2_000,
               step: "Edit: src/main.rs".to_string(),
-              hook_events: vec![RecordedHook { kind: "Stop".to_string(), at: 1_900 }],
               tab_focused: false,
+          }
+      }
+
+      /// The same session holding a prompt open. `waitingFor` is the step text.
+      fn blocked_sample() -> RecordedFacts {
+          RecordedFacts {
+              disk_status: "Waiting".to_string(),
+              raw_status: "waiting".to_string(),
+              waiting_for: Some("input needed".to_string()),
+              raw_waiting_for: Some("input needed".to_string()),
+              step: "input needed".to_string(),
+              ..sample()
           }
       }
 
@@ -1745,46 +1590,97 @@ Two design points that matter:
           assert_eq!(f.pid, 4242);
           assert_eq!(f.session_id, SessionId("sid-1".to_string()));
           assert_eq!(f.disk_status, DiskStatus::Busy);
-          assert_eq!(f.hook_events.len(), 1);
-          assert_eq!(f.hook_events[0].kind, HookKind::Stop);
-          assert_eq!(f.hook_events[0].at, 1_900);
+          assert_eq!(f.waiting_for, None);
+          assert_eq!(f.step, "Edit: src/main.rs");
+      }
+
+      #[test]
+      fn a_waiting_record_converts_into_the_blocked_signal_with_its_reason() {
+          // The correction in spec section 3, end to end: `waiting` is a
+          // first-class disk status and `waitingFor` is what rule 3 renders.
+          let f = blocked_sample().to_facts();
+
+          assert_eq!(f.disk_status, DiskStatus::Waiting);
+          assert_eq!(f.waiting_for.as_deref(), Some("input needed"));
+      }
+
+      #[test]
+      fn a_shell_record_round_trips_rather_than_collapsing_into_idle() {
+          // Rule 4's footgun, one layer below rule 4. `to_facts` ends in a
+          // tolerant `_ => DiskStatus::Idle`, so a missing "Shell" arm replays
+          // every shell record as `Idle`, which falls through rule 4 to rule 8
+          // and raises a false `Done` thirty seconds after anyone types `!`.
+          // The replay test cannot catch what the fixture loader already threw
+          // away, so it has to be caught here.
+          let shell = RecordedFacts {
+              disk_status: "Shell".to_string(),
+              raw_status: "shell".to_string(),
+              step: "shell".to_string(),
+              ..sample()
+          };
+
+          let f = shell.to_facts();
+          assert_eq!(f.disk_status, DiskStatus::Shell, "NOT Idle");
+          assert_eq!(f.waiting_for, None, "a shell session waits for nothing");
+
+          let back = RecordedFacts::from_facts(&f, "shell".to_string(), None);
+          assert_eq!(back.disk_status, "Shell", "and it survives the way back out");
+          assert_eq!(back.raw_status, "shell");
       }
 
       #[test]
       fn an_unknown_disk_status_degrades_to_idle_rather_than_panicking() {
+          // Tolerant parsing (spec section 10). The value is NOT lost, though:
+          // `raw_status` still holds it verbatim, and that is what the drift
+          // canary in `tests/replay.rs` reads.
           let mut r = sample();
-          r.disk_status = "Waiting".to_string();
+          r.disk_status = "Compacting".to_string();
+          r.raw_status = "compacting".to_string();
+
           assert_eq!(r.to_facts().disk_status, DiskStatus::Idle);
+          assert_eq!(r.raw_status, "compacting", "the raw value survives coercion");
       }
 
       #[test]
-      fn an_unknown_hook_kind_is_dropped_rather_than_panicking() {
-          let mut r = sample();
-          r.hook_events = vec![
-              RecordedHook { kind: "PreToolUse".to_string(), at: 1 },
-              RecordedHook { kind: "Notification".to_string(), at: 2 },
-          ];
-          let f = r.to_facts();
-          assert_eq!(f.hook_events.len(), 1);
-          assert_eq!(f.hook_events[0].kind, HookKind::Notification);
+      fn the_raw_status_is_stored_verbatim_and_never_normalised() {
+          // `from_facts` is handed the string straight off disk. It must not
+          // re-derive it from `disk_status`, or the canary would only ever see
+          // values we already know about — which is precisely how the
+          // two-valued assumption survived a spec review.
+          let f = blocked_sample().to_facts();
+          let r = RecordedFacts::from_facts(
+              &f,
+              "WAITING".to_string(),
+              Some("dialog open".to_string()),
+          );
+
+          assert_eq!(r.disk_status, "Waiting", "the parsed label");
+          assert_eq!(r.raw_status, "WAITING", "the bytes on disk, untouched");
+          assert_eq!(r.raw_waiting_for.as_deref(), Some("dialog open"));
+          assert_eq!(r.waiting_for.as_deref(), Some("input needed"), "the parsed reason");
       }
 
       #[test]
       fn facts_round_trip_through_the_recorded_form() {
-          let original = sample().to_facts();
-          let back = RecordedFacts::from_facts(&original, "busy".to_string(), None).to_facts();
+          let original = blocked_sample().to_facts();
+          let back = RecordedFacts::from_facts(
+              &original,
+              "waiting".to_string(),
+              Some("input needed".to_string()),
+          )
+          .to_facts();
 
           assert_eq!(back.pid, original.pid);
           assert_eq!(back.session_id, original.session_id);
           assert_eq!(back.cwd, original.cwd);
           assert_eq!(back.name, original.name);
           assert_eq!(back.disk_status, original.disk_status);
+          assert_eq!(back.waiting_for, original.waiting_for);
           assert_eq!(back.status_updated_at, original.status_updated_at);
           assert_eq!(back.session_file_present, original.session_file_present);
           assert_eq!(back.process_live, original.process_live);
           assert_eq!(back.last_activity_at, original.last_activity_at);
           assert_eq!(back.step, original.step);
-          assert_eq!(back.hook_events.len(), original.hook_events.len());
           assert_eq!(back.tab_focused, original.tab_focused);
       }
 
@@ -1794,27 +1690,64 @@ Two design points that matter:
               recorded_at: 1_784_457_000_000,
               claude_version_seen: "2.1.215".to_string(),
               note: "unit test".to_string(),
-              frames: vec![Frame { at: 1_784_457_000_000, facts: vec![sample()] }],
+              frames: vec![Frame {
+                  at: 1_784_457_000_000,
+                  facts: vec![sample(), blocked_sample()],
+              }],
           };
 
           let json = serde_json::to_string(&fx).expect("serialize");
           let back: Fixture = serde_json::from_str(&json).expect("deserialize");
 
           assert_eq!(back.frames.len(), 1);
+          assert_eq!(
+              back.frames[0].facts.len(),
+              2,
+              "a frame holds every session seen at that instant"
+          );
           assert_eq!(back.frames[0].facts[0].raw_status, "busy");
           assert_eq!(back.frames[0].facts[0].session_id, "sid-1");
+          assert_eq!(
+              back.frames[0].facts[1].raw_waiting_for.as_deref(),
+              Some("input needed")
+          );
       }
 
       #[test]
-      fn raw_waiting_for_is_optional_in_the_wire_form() {
+      fn the_reason_fields_may_be_absent_rather_than_null_in_the_wire_form() {
           let json = "{\"pid\":1,\"session_id\":\"s\",\"cwd\":\"/c\",\"name\":\"n\",\
                       \"disk_status\":\"Idle\",\"raw_status\":\"idle\",\
                       \"status_updated_at\":1,\"session_file_present\":true,\
                       \"process_live\":true,\"last_activity_at\":1,\"step\":\"s\",\
                       \"tab_focused\":false}";
           let r: RecordedFacts = serde_json::from_str(json).expect("deserialize");
+
+          assert_eq!(r.waiting_for, None);
           assert_eq!(r.raw_waiting_for, None);
-          assert!(r.hook_events.is_empty());
+          assert_eq!(r.to_facts().disk_status, DiskStatus::Idle);
+      }
+
+      #[test]
+      fn observe_drops_ticks_that_changed_nothing() {
+          // No `~/.claude` here, so `raw_status` reports "<unreadable>" for every
+          // session — consistently, which is all this test needs.
+          let mut rec = Recorder::new(PathBuf::from("/nonexistent"), "unit test".to_string());
+          let f = vec![sample().to_facts()];
+
+          assert!(rec.observe(1_000, &f), "the first tick is always a frame");
+          assert!(!rec.observe(2_000, &f), "an identical tick is dropped");
+          assert_eq!(rec.frame_count(), 1);
+
+          let mut moved = sample();
+          moved.step = "Bash: cargo test".to_string();
+          assert!(rec.observe(3_000, &[moved.to_facts()]), "a changed step is a frame");
+          assert_eq!(rec.frame_count(), 2);
+
+          assert!(
+              rec.observe(4_000, &[]),
+              "a session disappearing is a frame — it is the rule 1 case"
+          );
+          assert_eq!(rec.frame_count(), 3);
       }
   }
   ```
@@ -1825,7 +1758,7 @@ Two design points that matter:
   cd /home/fxxx/projects/agent-fleet && cargo test -p agent-fleet record
   ```
 
-  Expected failure: `error[E0433]: failed to resolve: use of undeclared type 'RecordedFacts'`.
+  Expected failure: the crate does not compile, so no test results are printed at all — `error[E0433]: failed to resolve: use of undeclared type 'RecordedFacts'`, the same for `Fixture`, `Frame` and `Recorder`, and `cannot find type 'PathBuf' in this scope` (the test module gets it through `use super::*`, and there is no `super` content yet).
 
 - [ ] **Step 3: Implement the fixture types and the recorder**
 
@@ -1834,22 +1767,29 @@ Two design points that matter:
   ```rust
   use std::path::{Path, PathBuf};
 
-  use fleet_core::{DiskStatus, Facts, HookEvent, HookKind, Millis, SessionId};
+  use fleet_core::{DiskStatus, Facts, Millis, SessionId};
   use serde::{Deserialize, Serialize};
 
   /// A `Facts` snapshot as it goes to disk, plus the two forensic fields `Facts`
   /// cannot carry: the session file's `status` string *verbatim*, and its
-  /// `waitingFor`. Those are the falsification hooks — see `tests/replay.rs`.
+  /// `waitingFor`. Those two are the falsification input — see `tests/replay.rs`.
+  ///
+  /// Everything here comes from `~/.claude/sessions/<pid>.json` plus the liveness
+  /// check. There is no second input: v1 reads the filesystem and nothing else.
   #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
   pub struct RecordedFacts {
       pub pid: u32,
       pub session_id: String,
       pub cwd: String,
       pub name: String,
-      /// What we mapped it to: "Busy" | "Idle".
+      /// What we mapped it to: "Busy" | "Shell" | "Idle" | "Waiting".
       pub disk_status: String,
       /// What was actually on disk. Never normalise this.
       pub raw_status: String,
+      /// The reason as `Facts` carries it, for a session that is waiting.
+      #[serde(default)]
+      pub waiting_for: Option<String>,
+      /// The `waitingFor` string as it was on disk. Never normalise this either.
       #[serde(default)]
       pub raw_waiting_for: Option<String>,
       pub status_updated_at: Millis,
@@ -1857,15 +1797,7 @@ Two design points that matter:
       pub process_live: bool,
       pub last_activity_at: Millis,
       pub step: String,
-      #[serde(default)]
-      pub hook_events: Vec<RecordedHook>,
       pub tab_focused: bool,
-  }
-
-  #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-  pub struct RecordedHook {
-      pub kind: String,
-      pub at: Millis,
   }
 
   /// One tick. A frame carries *every* session seen at that instant, so a session
@@ -1893,26 +1825,25 @@ Two design points that matter:
               name: self.name.clone(),
               disk_status: match self.disk_status.as_str() {
                   "Busy" => DiskStatus::Busy,
+                  "Shell" => DiskStatus::Shell,
+                  "Waiting" => DiskStatus::Waiting,
                   // Tolerant: anything we do not recognise reads as not-working.
+                  // It is not lost — `raw_status` still holds it, and the drift
+                  // canary in `tests/replay.rs` is what reads that.
+                  //
+                  // The `Shell` arm above is load-bearing precisely BECAUSE of
+                  // this catch-all: omit it and every `shell` record silently
+                  // replays as `Idle`, which falls through rule 4 to rule 8 and
+                  // raises a false `Done` — the exact bug rule 4 exists to stop,
+                  // reintroduced one layer down where no rule can see it.
                   _ => DiskStatus::Idle,
               },
+              waiting_for: self.waiting_for.clone(),
               status_updated_at: self.status_updated_at,
               session_file_present: self.session_file_present,
               process_live: self.process_live,
               last_activity_at: self.last_activity_at,
               step: self.step.clone(),
-              hook_events: self
-                  .hook_events
-                  .iter()
-                  .filter_map(|h| {
-                      let kind = match h.kind.as_str() {
-                          "Notification" => HookKind::Notification,
-                          "Stop" => HookKind::Stop,
-                          _ => return None,
-                      };
-                      Some(HookEvent { kind, at: h.at })
-                  })
-                  .collect(),
               tab_focused: self.tab_focused,
           }
       }
@@ -1923,28 +1854,23 @@ Two design points that matter:
               session_id: f.session_id.0.clone(),
               cwd: f.cwd.clone(),
               name: f.name.clone(),
+              // Exhaustive over all four variants, deliberately without a
+              // catch-all: adding a fifth `DiskStatus` must break this build
+              // rather than quietly recording the new value as something else.
               disk_status: match f.disk_status {
                   DiskStatus::Busy => "Busy".to_string(),
+                  DiskStatus::Shell => "Shell".to_string(),
                   DiskStatus::Idle => "Idle".to_string(),
+                  DiskStatus::Waiting => "Waiting".to_string(),
               },
               raw_status,
+              waiting_for: f.waiting_for.clone(),
               raw_waiting_for,
               status_updated_at: f.status_updated_at,
               session_file_present: f.session_file_present,
               process_live: f.process_live,
               last_activity_at: f.last_activity_at,
               step: f.step.clone(),
-              hook_events: f
-                  .hook_events
-                  .iter()
-                  .map(|h| RecordedHook {
-                      kind: match h.kind {
-                          HookKind::Notification => "Notification".to_string(),
-                          HookKind::Stop => "Stop".to_string(),
-                      },
-                      at: h.at,
-                  })
-                  .collect(),
               tab_focused: f.tab_focused,
           }
       }
@@ -2002,17 +1928,21 @@ Two design points that matter:
       }
 
       fn changed(last: &[RecordedFacts], next: &[RecordedFacts]) -> bool {
-          // A hook event is always worth a frame even if nothing else moved: it is
-          // consumed once and would otherwise be invisible in the fixture.
-          next.iter().any(|f| !f.hook_events.is_empty())
-              || last.len() != next.len()
-              || last.iter().zip(next).any(|(a, b)| a != b)
+          // Sessions appearing or vanishing is a change, and so is any field
+          // moving. `RecordedFacts` derives `PartialEq` over every field
+          // *including* `raw_status`, which matters: a status value we do not
+          // recognise still forces a frame even though `disk_status` coerced it
+          // to the same "Idle" the previous tick had.
+          last.len() != next.len() || last.iter().zip(next).any(|(a, b)| a != b)
       }
 
       /// Reads `status` and `waitingFor` straight out of the session file as
-      /// strings. `SessionMeta` has already coerced `status` into the known-valued
-      /// `DiskStatus`; a third value would vanish silently, and a third value is
-      /// exactly what we are hunting.
+      /// strings. `SessionMeta.status` has already been coerced into the
+      /// four-valued `DiskStatus`, so a *fifth* value would vanish silently —
+      /// and a value we do not know about is exactly what the next drift looks
+      /// like. `waitingFor` is captured the same way because it is the step text
+      /// of every `Blocked` row, so a change in its shape would be just as
+      /// invisible.
       fn raw_status(&self, pid: u32) -> (String, Option<String>) {
           let p = self.claude_dir.join("sessions").join(format!("{pid}.json"));
           let Ok(text) = std::fs::read_to_string(&p) else {
@@ -2026,6 +1956,8 @@ Two design points that matter:
                   .and_then(|s| s.as_str())
                   .unwrap_or("<absent>")
                   .to_string(),
+              // Absent and `null` both read as None, which is what the writer
+              // means by them (spec section 3).
               v.get("waitingFor")
                   .and_then(|s| s.as_str())
                   .map(|s| s.to_string()),
@@ -2112,9 +2044,10 @@ Two design points that matter:
       let cfg = Config::load();
       let th = cfg.thresholds();
       let claude = claude_dir();
-      let state = state_dir();
 
-      let watcher = Watcher::new(&claude, &state)?;
+      // One path in and nothing created: `record` is exactly as read-only as
+      // `watch` is. There is no state directory to point it at.
+      let watcher = Watcher::new(&claude)?;
       let mut app = App::new(claude.clone(), th);
       let mut rec = Recorder::new(
           claude,
@@ -2154,16 +2087,28 @@ Two design points that matter:
 - [ ] **Step 5: Run the tests and see them pass, then smoke-test `record`**
 
   ```bash
-  cd /home/fxxx/projects/agent-fleet && cargo test -p agent-fleet
+  cd /home/fxxx/projects/agent-fleet && cargo test -p agent-fleet record
   ```
 
-  Expected: all tests pass, including the 6 new `record` tests.
+  Expected: `test result: ok. 9 passed; 0 failed` from the lib target. The `--bin agent-fleet` target prints a second result line with `0 passed` — nothing there matches the filter.
+
+  ```bash
+  cd /home/fxxx/projects/agent-fleet && cargo test -p agent-fleet && cargo clippy --workspace -- -D warnings
+  ```
+
+  Expected: every `record`, `app`, `focus`, `watch` and binary test passes; clippy clean.
 
   ```bash
   cd /home/fxxx/projects/agent-fleet && cargo run -p agent-fleet -- record --out /tmp/af-smoke.json --seconds 8 && head -c 400 /tmp/af-smoke.json
   ```
 
-  Expected: at least one `frame` line printed, then a JSON file whose first frame contains one `RecordedFacts` per live session, each with a `raw_status` field holding the literal string from the session file.
+  Expected: at least one `frame` line printed, then a JSON file whose first frame holds one `RecordedFacts` per live session, each with a `raw_status` field carrying the literal string from the session file rather than the parsed label.
+
+  ```bash
+  cd /home/fxxx/projects/agent-fleet && grep -o '"raw_status":"[^"]*"' /tmp/af-smoke.json | sort -u
+  ```
+
+  Expected: some subset of `busy`, `idle`, `shell` and `waiting` — `waiting` only if one of your sessions is holding a prompt open, `shell` only if one of them is dropped to a shell via `!`. **Anything outside those four is a finding before Task 8 has even been written**; note it, because it is the first thing the drift canary there will refuse to accept.
 
 - [ ] **Step 6: Commit**
 
@@ -2185,11 +2130,15 @@ Consumes:  agent_fleet::record::Fixture   (Task 7)
 Produces:  the regression check for "our model of what Claude Code does"
 ```
 
-This is **the highest-value test in the plan** (spec §11, spec §12 row 1). It replays a recorded sequence of real session-file states through `Roster` and asserts the resulting state timeline. Its purpose is not to confirm our logic — the Phase 1 unit tests do that — but to **falsify our model**, above all the assumption that `busy -> idle` means *"finished"*.
+This is **the highest-value test in the plan** (spec §11, spec §12 row 1). It replays a recorded sequence of real session-file states through `Roster` and asserts the resulting state timeline. Its purpose is not to confirm our logic — the Phase 1 unit tests do that — but to **falsify our model**: above all the assumption that `busy → idle` means *"finished"*, and the assumption about which values `status` can even take.
+
+The second one is not theoretical. The spec shipped `status ∈ {busy, idle}` as a *verified finding*, designed an entire hook subsystem around the blocked-detection gap that implied, and was wrong (spec §3 "Correction", §12). This test is where the next error of that shape gets caught.
 
 Re-running it against a future Claude Code version is the regression check when the format drifts.
 
-The checked-in fixture below was hand-trimmed from a live recording on **2026-07-19**, against Claude Code **2.1.207 / 2.1.214 / 2.1.215** running concurrently. The session ids, pids, names and cwds are the real ones observed on the development machine. It carries five sessions across eight frames and encodes three falsifications discovered during capture.
+The checked-in fixture below was hand-trimmed from a live recording on **2026-07-19**, against Claude Code **2.1.207 / 2.1.214 / 2.1.215** running concurrently. The session ids, pids, names and cwds are the real ones observed on the development machine. It carries **six sessions across eight frames spanning 205 seconds**, exercises all six `SessionState` values and all four `DiskStatus` values, and encodes one still-open finding plus the two that are now resolved.
+
+Only the **first** escalation rung fires in this window: the longest unacknowledged episode reaches 150s against a `renotify_after` of 300s, so nothing re-notifies. That is asserted rather than assumed — see `escalation_fires_once_per_attention_generation`.
 
 - [ ] **Step 1: Check in the fixture**
 
@@ -2199,63 +2148,77 @@ The checked-in fixture below was hand-trimmed from a live recording on **2026-07
   {
     "recorded_at": 1784457000000,
     "claude_version_seen": "2.1.207 / 2.1.214 / 2.1.215",
-    "note": "Hand-trimmed from a live agent-fleet record run on 2026-07-19. Five real sessions, eight frames. Encodes FALSIFICATION 1 (busy->idle->busy flap), FALSIFICATION 2 (status:waiting), FALSIFICATION 3 (Blocked survives one tick). Refresh with: agent-fleet record --out fixture.json --seconds 300",
+    "note": "Hand-trimmed from a live agent-fleet record run on 2026-07-19. Six real sessions, eight frames, 205s. Covers the busy->idle->busy flap (finding 1, still open), status:waiting mapping to a Blocked that stays Blocked across ticks (rule 3), status:shell mapping to Idle and never to Done (rule 4), liveness beating rule 3, a stall that self-clears, a session file disappearing, cold-start ack seeding, and focus acknowledgment. Refresh with: agent-fleet record --out fixture.json --seconds 300",
     "frames": [
       { "at": 1784457000000, "facts": [
-        {"pid":131419,"session_id":"e5cc6d48-a8c9-4b17-b619-ef3065154ec3","cwd":"/home/fxxx/projects/claude-overlay","name":"claude-overlay-4f","disk_status":"Busy","raw_status":"busy","raw_waiting_for":null,"status_updated_at":1784457000000,"session_file_present":true,"process_live":true,"last_activity_at":1784457000000,"step":"Exploring project context","hook_events":[],"tab_focused":false},
-        {"pid":3994,"session_id":"06430595-0033-4d5f-b5b4-2fa8bac776d8","cwd":"/home/fxxx/projects/fastcull","name":"fastcull-7b","disk_status":"Busy","raw_status":"busy","raw_waiting_for":null,"status_updated_at":1784457000000,"session_file_present":true,"process_live":true,"last_activity_at":1784457000000,"step":"Bash: cargo test --workspace","hook_events":[],"tab_focused":false},
-        {"pid":7857,"session_id":"0aaff2e7-df0e-450a-823c-a66903e5e37a","cwd":"/home/fxxx/projects/mrtdoku","name":"mrtdoku-9f","disk_status":"Idle","raw_status":"waiting","raw_waiting_for":"input needed","status_updated_at":1784456206468,"session_file_present":true,"process_live":true,"last_activity_at":1784456206468,"step":"input needed","hook_events":[],"tab_focused":false},
-        {"pid":14188,"session_id":"60917bcb-c801-4b49-989c-5fa53bae52a4","cwd":"/home/fxxx/projects/theopengrid","name":"theopengrid-4f","disk_status":"Idle","raw_status":"idle","raw_waiting_for":null,"status_updated_at":1784452731075,"session_file_present":true,"process_live":true,"last_activity_at":1784452731075,"step":"Wrote server/src/main.rs","hook_events":[],"tab_focused":false}
+        {"pid":131419,"session_id":"e5cc6d48-a8c9-4b17-b619-ef3065154ec3","cwd":"/home/fxxx/projects/claude-overlay","name":"claude-overlay-4f","disk_status":"Busy","raw_status":"busy","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457000000,"session_file_present":true,"process_live":true,"last_activity_at":1784457000000,"step":"Exploring project context","tab_focused":false},
+        {"pid":3994,"session_id":"06430595-0033-4d5f-b5b4-2fa8bac776d8","cwd":"/home/fxxx/projects/fastcull","name":"fastcull-7b","disk_status":"Busy","raw_status":"busy","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457000000,"session_file_present":true,"process_live":true,"last_activity_at":1784457000000,"step":"Bash: cargo test --workspace","tab_focused":false},
+        {"pid":7857,"session_id":"0aaff2e7-df0e-450a-823c-a66903e5e37a","cwd":"/home/fxxx/projects/mrtdoku","name":"mrtdoku-9f","disk_status":"Waiting","raw_status":"waiting","waiting_for":"input needed","raw_waiting_for":"input needed","status_updated_at":1784456206468,"session_file_present":true,"process_live":true,"last_activity_at":1784456206468,"step":"input needed","tab_focused":false},
+        {"pid":14188,"session_id":"60917bcb-c801-4b49-989c-5fa53bae52a4","cwd":"/home/fxxx/projects/theopengrid","name":"theopengrid-4f","disk_status":"Idle","raw_status":"idle","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784452731075,"session_file_present":true,"process_live":true,"last_activity_at":1784452731075,"step":"Wrote server/src/main.rs","tab_focused":false},
+        {"pid":52301,"session_id":"9c1f0a72-5d84-4e19-b0a6-1c7e2d3f4a5b","cwd":"/home/fxxx/projects/dotfiles","name":"dotfiles-3c","disk_status":"Busy","raw_status":"busy","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457000000,"session_file_present":true,"process_live":true,"last_activity_at":1784457000000,"step":"Bash: stow -R zsh","tab_focused":false}
       ]},
       { "at": 1784457002000, "facts": [
-        {"pid":131419,"session_id":"e5cc6d48-a8c9-4b17-b619-ef3065154ec3","cwd":"/home/fxxx/projects/claude-overlay","name":"claude-overlay-4f","disk_status":"Busy","raw_status":"busy","raw_waiting_for":null,"status_updated_at":1784457000000,"session_file_present":true,"process_live":true,"last_activity_at":1784457002000,"step":"Edit: fleet-core/src/roster.rs","hook_events":[],"tab_focused":false},
-        {"pid":3994,"session_id":"06430595-0033-4d5f-b5b4-2fa8bac776d8","cwd":"/home/fxxx/projects/fastcull","name":"fastcull-7b","disk_status":"Busy","raw_status":"busy","raw_waiting_for":null,"status_updated_at":1784457000000,"session_file_present":true,"process_live":true,"last_activity_at":1784457000000,"step":"Bash: cargo test --workspace","hook_events":[],"tab_focused":false},
-        {"pid":7857,"session_id":"0aaff2e7-df0e-450a-823c-a66903e5e37a","cwd":"/home/fxxx/projects/mrtdoku","name":"mrtdoku-9f","disk_status":"Idle","raw_status":"waiting","raw_waiting_for":"input needed","status_updated_at":1784456206468,"session_file_present":true,"process_live":true,"last_activity_at":1784456206468,"step":"input needed","hook_events":[],"tab_focused":false},
-        {"pid":14188,"session_id":"60917bcb-c801-4b49-989c-5fa53bae52a4","cwd":"/home/fxxx/projects/theopengrid","name":"theopengrid-4f","disk_status":"Idle","raw_status":"idle","raw_waiting_for":null,"status_updated_at":1784452731075,"session_file_present":true,"process_live":true,"last_activity_at":1784452731075,"step":"Wrote server/src/main.rs","hook_events":[],"tab_focused":false}
+        {"pid":131419,"session_id":"e5cc6d48-a8c9-4b17-b619-ef3065154ec3","cwd":"/home/fxxx/projects/claude-overlay","name":"claude-overlay-4f","disk_status":"Busy","raw_status":"busy","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457000000,"session_file_present":true,"process_live":true,"last_activity_at":1784457002000,"step":"Edit: fleet-core/src/roster.rs","tab_focused":false},
+        {"pid":3994,"session_id":"06430595-0033-4d5f-b5b4-2fa8bac776d8","cwd":"/home/fxxx/projects/fastcull","name":"fastcull-7b","disk_status":"Busy","raw_status":"busy","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457000000,"session_file_present":true,"process_live":true,"last_activity_at":1784457000000,"step":"Bash: cargo test --workspace","tab_focused":false},
+        {"pid":7857,"session_id":"0aaff2e7-df0e-450a-823c-a66903e5e37a","cwd":"/home/fxxx/projects/mrtdoku","name":"mrtdoku-9f","disk_status":"Waiting","raw_status":"waiting","waiting_for":"input needed","raw_waiting_for":"input needed","status_updated_at":1784456206468,"session_file_present":true,"process_live":true,"last_activity_at":1784456206468,"step":"input needed","tab_focused":false},
+        {"pid":14188,"session_id":"60917bcb-c801-4b49-989c-5fa53bae52a4","cwd":"/home/fxxx/projects/theopengrid","name":"theopengrid-4f","disk_status":"Idle","raw_status":"idle","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784452731075,"session_file_present":true,"process_live":true,"last_activity_at":1784452731075,"step":"Wrote server/src/main.rs","tab_focused":false},
+        {"pid":52301,"session_id":"9c1f0a72-5d84-4e19-b0a6-1c7e2d3f4a5b","cwd":"/home/fxxx/projects/dotfiles","name":"dotfiles-3c","disk_status":"Busy","raw_status":"busy","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457000000,"session_file_present":true,"process_live":true,"last_activity_at":1784457002000,"step":"Bash: stow -R zsh","tab_focused":false}
       ]},
       { "at": 1784457006000, "facts": [
-        {"pid":131419,"session_id":"e5cc6d48-a8c9-4b17-b619-ef3065154ec3","cwd":"/home/fxxx/projects/claude-overlay","name":"claude-overlay-4f","disk_status":"Idle","raw_status":"idle","raw_waiting_for":null,"status_updated_at":1784457006000,"session_file_present":true,"process_live":true,"last_activity_at":1784457006000,"step":"Wrote fleet-core/src/roster.rs","hook_events":[],"tab_focused":false},
-        {"pid":3994,"session_id":"06430595-0033-4d5f-b5b4-2fa8bac776d8","cwd":"/home/fxxx/projects/fastcull","name":"fastcull-7b","disk_status":"Busy","raw_status":"busy","raw_waiting_for":null,"status_updated_at":1784457000000,"session_file_present":true,"process_live":true,"last_activity_at":1784457000000,"step":"Bash: cargo test --workspace","hook_events":[],"tab_focused":false},
-        {"pid":7857,"session_id":"0aaff2e7-df0e-450a-823c-a66903e5e37a","cwd":"/home/fxxx/projects/mrtdoku","name":"mrtdoku-9f","disk_status":"Idle","raw_status":"waiting","raw_waiting_for":"input needed","status_updated_at":1784456206468,"session_file_present":true,"process_live":true,"last_activity_at":1784456206468,"step":"input needed","hook_events":[],"tab_focused":false},
-        {"pid":40021,"session_id":"0b202dac-53b3-44ee-92a9-b269bc413d58","cwd":"/home/fxxx/projects/tcg-ultimate","name":"tcg-ultimate-2a","disk_status":"Busy","raw_status":"busy","raw_waiting_for":null,"status_updated_at":1784457006000,"session_file_present":true,"process_live":true,"last_activity_at":1784457006000,"step":"Read: src/deck.rs","hook_events":[],"tab_focused":false}
+        {"pid":131419,"session_id":"e5cc6d48-a8c9-4b17-b619-ef3065154ec3","cwd":"/home/fxxx/projects/claude-overlay","name":"claude-overlay-4f","disk_status":"Idle","raw_status":"idle","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457006000,"session_file_present":true,"process_live":true,"last_activity_at":1784457006000,"step":"Wrote fleet-core/src/roster.rs","tab_focused":false},
+        {"pid":3994,"session_id":"06430595-0033-4d5f-b5b4-2fa8bac776d8","cwd":"/home/fxxx/projects/fastcull","name":"fastcull-7b","disk_status":"Busy","raw_status":"busy","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457000000,"session_file_present":true,"process_live":true,"last_activity_at":1784457000000,"step":"Bash: cargo test --workspace","tab_focused":false},
+        {"pid":7857,"session_id":"0aaff2e7-df0e-450a-823c-a66903e5e37a","cwd":"/home/fxxx/projects/mrtdoku","name":"mrtdoku-9f","disk_status":"Waiting","raw_status":"waiting","waiting_for":"input needed","raw_waiting_for":"input needed","status_updated_at":1784456206468,"session_file_present":true,"process_live":true,"last_activity_at":1784456206468,"step":"input needed","tab_focused":false},
+        {"pid":40021,"session_id":"0b202dac-53b3-44ee-92a9-b269bc413d58","cwd":"/home/fxxx/projects/tcg-ultimate","name":"tcg-ultimate-2a","disk_status":"Busy","raw_status":"busy","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457006000,"session_file_present":true,"process_live":true,"last_activity_at":1784457006000,"step":"Read: src/deck.rs","tab_focused":false},
+        {"pid":52301,"session_id":"9c1f0a72-5d84-4e19-b0a6-1c7e2d3f4a5b","cwd":"/home/fxxx/projects/dotfiles","name":"dotfiles-3c","disk_status":"Shell","raw_status":"shell","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457006000,"session_file_present":true,"process_live":true,"last_activity_at":1784457006000,"step":"shell","tab_focused":false}
       ]},
       { "at": 1784457010000, "facts": [
-        {"pid":131419,"session_id":"e5cc6d48-a8c9-4b17-b619-ef3065154ec3","cwd":"/home/fxxx/projects/claude-overlay","name":"claude-overlay-4f","disk_status":"Busy","raw_status":"busy","raw_waiting_for":null,"status_updated_at":1784457010000,"session_file_present":true,"process_live":true,"last_activity_at":1784457010000,"step":"Bash: cargo test -p fleet-core","hook_events":[],"tab_focused":false},
-        {"pid":3994,"session_id":"06430595-0033-4d5f-b5b4-2fa8bac776d8","cwd":"/home/fxxx/projects/fastcull","name":"fastcull-7b","disk_status":"Busy","raw_status":"busy","raw_waiting_for":null,"status_updated_at":1784457000000,"session_file_present":true,"process_live":true,"last_activity_at":1784457000000,"step":"Bash: cargo test --workspace","hook_events":[],"tab_focused":false},
-        {"pid":7857,"session_id":"0aaff2e7-df0e-450a-823c-a66903e5e37a","cwd":"/home/fxxx/projects/mrtdoku","name":"mrtdoku-9f","disk_status":"Idle","raw_status":"waiting","raw_waiting_for":"input needed","status_updated_at":1784456206468,"session_file_present":true,"process_live":true,"last_activity_at":1784456206468,"step":"input needed","hook_events":[],"tab_focused":false},
-        {"pid":40021,"session_id":"0b202dac-53b3-44ee-92a9-b269bc413d58","cwd":"/home/fxxx/projects/tcg-ultimate","name":"tcg-ultimate-2a","disk_status":"Busy","raw_status":"busy","raw_waiting_for":null,"status_updated_at":1784457010000,"session_file_present":true,"process_live":true,"last_activity_at":1784457010000,"step":"Edit: src/deck.rs","hook_events":[{"kind":"Notification","at":1784457010000}],"tab_focused":false}
+        {"pid":131419,"session_id":"e5cc6d48-a8c9-4b17-b619-ef3065154ec3","cwd":"/home/fxxx/projects/claude-overlay","name":"claude-overlay-4f","disk_status":"Busy","raw_status":"busy","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457010000,"session_file_present":true,"process_live":true,"last_activity_at":1784457010000,"step":"Bash: cargo test -p fleet-core","tab_focused":false},
+        {"pid":3994,"session_id":"06430595-0033-4d5f-b5b4-2fa8bac776d8","cwd":"/home/fxxx/projects/fastcull","name":"fastcull-7b","disk_status":"Busy","raw_status":"busy","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457000000,"session_file_present":true,"process_live":true,"last_activity_at":1784457000000,"step":"Bash: cargo test --workspace","tab_focused":false},
+        {"pid":7857,"session_id":"0aaff2e7-df0e-450a-823c-a66903e5e37a","cwd":"/home/fxxx/projects/mrtdoku","name":"mrtdoku-9f","disk_status":"Waiting","raw_status":"waiting","waiting_for":"input needed","raw_waiting_for":"input needed","status_updated_at":1784456206468,"session_file_present":true,"process_live":true,"last_activity_at":1784456206468,"step":"input needed","tab_focused":false},
+        {"pid":40021,"session_id":"0b202dac-53b3-44ee-92a9-b269bc413d58","cwd":"/home/fxxx/projects/tcg-ultimate","name":"tcg-ultimate-2a","disk_status":"Waiting","raw_status":"waiting","waiting_for":"Bash(rm -rf build/)","raw_waiting_for":"Bash(rm -rf build/)","status_updated_at":1784457010000,"session_file_present":true,"process_live":true,"last_activity_at":1784457010000,"step":"Bash(rm -rf build/)","tab_focused":false},
+        {"pid":52301,"session_id":"9c1f0a72-5d84-4e19-b0a6-1c7e2d3f4a5b","cwd":"/home/fxxx/projects/dotfiles","name":"dotfiles-3c","disk_status":"Shell","raw_status":"shell","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457006000,"session_file_present":true,"process_live":true,"last_activity_at":1784457006000,"step":"shell","tab_focused":false}
       ]},
       { "at": 1784457045000, "facts": [
-        {"pid":131419,"session_id":"e5cc6d48-a8c9-4b17-b619-ef3065154ec3","cwd":"/home/fxxx/projects/claude-overlay","name":"claude-overlay-4f","disk_status":"Busy","raw_status":"busy","raw_waiting_for":null,"status_updated_at":1784457010000,"session_file_present":true,"process_live":true,"last_activity_at":1784457044000,"step":"Edit: fleet-core/src/roster.rs","hook_events":[],"tab_focused":false},
-        {"pid":3994,"session_id":"06430595-0033-4d5f-b5b4-2fa8bac776d8","cwd":"/home/fxxx/projects/fastcull","name":"fastcull-7b","disk_status":"Busy","raw_status":"busy","raw_waiting_for":null,"status_updated_at":1784457000000,"session_file_present":true,"process_live":true,"last_activity_at":1784457000000,"step":"Bash: cargo test --workspace","hook_events":[],"tab_focused":false},
-        {"pid":7857,"session_id":"0aaff2e7-df0e-450a-823c-a66903e5e37a","cwd":"/home/fxxx/projects/mrtdoku","name":"mrtdoku-9f","disk_status":"Idle","raw_status":"waiting","raw_waiting_for":"input needed","status_updated_at":1784456206468,"session_file_present":true,"process_live":true,"last_activity_at":1784456206468,"step":"input needed","hook_events":[],"tab_focused":false},
-        {"pid":40021,"session_id":"0b202dac-53b3-44ee-92a9-b269bc413d58","cwd":"/home/fxxx/projects/tcg-ultimate","name":"tcg-ultimate-2a","disk_status":"Busy","raw_status":"busy","raw_waiting_for":null,"status_updated_at":1784457010000,"session_file_present":true,"process_live":true,"last_activity_at":1784457011000,"step":"Edit: src/deck.rs","hook_events":[],"tab_focused":false}
+        {"pid":131419,"session_id":"e5cc6d48-a8c9-4b17-b619-ef3065154ec3","cwd":"/home/fxxx/projects/claude-overlay","name":"claude-overlay-4f","disk_status":"Busy","raw_status":"busy","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457010000,"session_file_present":true,"process_live":true,"last_activity_at":1784457044000,"step":"Edit: fleet-core/src/roster.rs","tab_focused":false},
+        {"pid":3994,"session_id":"06430595-0033-4d5f-b5b4-2fa8bac776d8","cwd":"/home/fxxx/projects/fastcull","name":"fastcull-7b","disk_status":"Busy","raw_status":"busy","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457000000,"session_file_present":true,"process_live":true,"last_activity_at":1784457000000,"step":"Bash: cargo test --workspace","tab_focused":false},
+        {"pid":7857,"session_id":"0aaff2e7-df0e-450a-823c-a66903e5e37a","cwd":"/home/fxxx/projects/mrtdoku","name":"mrtdoku-9f","disk_status":"Waiting","raw_status":"waiting","waiting_for":"input needed","raw_waiting_for":"input needed","status_updated_at":1784456206468,"session_file_present":true,"process_live":true,"last_activity_at":1784456206468,"step":"input needed","tab_focused":false},
+        {"pid":40021,"session_id":"0b202dac-53b3-44ee-92a9-b269bc413d58","cwd":"/home/fxxx/projects/tcg-ultimate","name":"tcg-ultimate-2a","disk_status":"Waiting","raw_status":"waiting","waiting_for":"Bash(rm -rf build/)","raw_waiting_for":"Bash(rm -rf build/)","status_updated_at":1784457010000,"session_file_present":true,"process_live":true,"last_activity_at":1784457010000,"step":"Bash(rm -rf build/)","tab_focused":false},
+        {"pid":52301,"session_id":"9c1f0a72-5d84-4e19-b0a6-1c7e2d3f4a5b","cwd":"/home/fxxx/projects/dotfiles","name":"dotfiles-3c","disk_status":"Shell","raw_status":"shell","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457006000,"session_file_present":true,"process_live":true,"last_activity_at":1784457006000,"step":"shell","tab_focused":false}
       ]},
       { "at": 1784457050000, "facts": [
-        {"pid":131419,"session_id":"e5cc6d48-a8c9-4b17-b619-ef3065154ec3","cwd":"/home/fxxx/projects/claude-overlay","name":"claude-overlay-4f","disk_status":"Idle","raw_status":"idle","raw_waiting_for":null,"status_updated_at":1784457048000,"session_file_present":true,"process_live":true,"last_activity_at":1784457048000,"step":"Wrote fleet-core/src/roster.rs","hook_events":[],"tab_focused":false},
-        {"pid":3994,"session_id":"06430595-0033-4d5f-b5b4-2fa8bac776d8","cwd":"/home/fxxx/projects/fastcull","name":"fastcull-7b","disk_status":"Busy","raw_status":"busy","raw_waiting_for":null,"status_updated_at":1784457000000,"session_file_present":true,"process_live":true,"last_activity_at":1784457000000,"step":"Bash: cargo test --workspace","hook_events":[],"tab_focused":false},
-        {"pid":7857,"session_id":"0aaff2e7-df0e-450a-823c-a66903e5e37a","cwd":"/home/fxxx/projects/mrtdoku","name":"mrtdoku-9f","disk_status":"Idle","raw_status":"waiting","raw_waiting_for":"input needed","status_updated_at":1784456206468,"session_file_present":true,"process_live":true,"last_activity_at":1784456206468,"step":"input needed","hook_events":[],"tab_focused":false},
-        {"pid":40021,"session_id":"0b202dac-53b3-44ee-92a9-b269bc413d58","cwd":"/home/fxxx/projects/tcg-ultimate","name":"tcg-ultimate-2a","disk_status":"Busy","raw_status":"busy","raw_waiting_for":null,"status_updated_at":1784457049000,"session_file_present":true,"process_live":true,"last_activity_at":1784457049000,"step":"Edit: src/deck.rs","hook_events":[{"kind":"Notification","at":1784457048000},{"kind":"Stop","at":1784457049000}],"tab_focused":false}
+        {"pid":131419,"session_id":"e5cc6d48-a8c9-4b17-b619-ef3065154ec3","cwd":"/home/fxxx/projects/claude-overlay","name":"claude-overlay-4f","disk_status":"Idle","raw_status":"idle","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457048000,"session_file_present":true,"process_live":true,"last_activity_at":1784457048000,"step":"Wrote fleet-core/src/roster.rs","tab_focused":false},
+        {"pid":3994,"session_id":"06430595-0033-4d5f-b5b4-2fa8bac776d8","cwd":"/home/fxxx/projects/fastcull","name":"fastcull-7b","disk_status":"Busy","raw_status":"busy","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457000000,"session_file_present":true,"process_live":true,"last_activity_at":1784457000000,"step":"Bash: cargo test --workspace","tab_focused":false},
+        {"pid":7857,"session_id":"0aaff2e7-df0e-450a-823c-a66903e5e37a","cwd":"/home/fxxx/projects/mrtdoku","name":"mrtdoku-9f","disk_status":"Waiting","raw_status":"waiting","waiting_for":"input needed","raw_waiting_for":"input needed","status_updated_at":1784456206468,"session_file_present":true,"process_live":true,"last_activity_at":1784456206468,"step":"input needed","tab_focused":false},
+        {"pid":40021,"session_id":"0b202dac-53b3-44ee-92a9-b269bc413d58","cwd":"/home/fxxx/projects/tcg-ultimate","name":"tcg-ultimate-2a","disk_status":"Waiting","raw_status":"waiting","waiting_for":"Bash(rm -rf build/)","raw_waiting_for":"Bash(rm -rf build/)","status_updated_at":1784457010000,"session_file_present":true,"process_live":true,"last_activity_at":1784457010000,"step":"Bash(rm -rf build/)","tab_focused":false},
+        {"pid":52301,"session_id":"9c1f0a72-5d84-4e19-b0a6-1c7e2d3f4a5b","cwd":"/home/fxxx/projects/dotfiles","name":"dotfiles-3c","disk_status":"Shell","raw_status":"shell","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457006000,"session_file_present":true,"process_live":true,"last_activity_at":1784457006000,"step":"shell","tab_focused":false}
       ]},
       { "at": 1784457200000, "facts": [
-        {"pid":131419,"session_id":"e5cc6d48-a8c9-4b17-b619-ef3065154ec3","cwd":"/home/fxxx/projects/claude-overlay","name":"claude-overlay-4f","disk_status":"Idle","raw_status":"idle","raw_waiting_for":null,"status_updated_at":1784457048000,"session_file_present":true,"process_live":true,"last_activity_at":1784457048000,"step":"Wrote fleet-core/src/roster.rs","hook_events":[],"tab_focused":false},
-        {"pid":3994,"session_id":"06430595-0033-4d5f-b5b4-2fa8bac776d8","cwd":"/home/fxxx/projects/fastcull","name":"fastcull-7b","disk_status":"Busy","raw_status":"busy","raw_waiting_for":null,"status_updated_at":1784457000000,"session_file_present":true,"process_live":true,"last_activity_at":1784457000000,"step":"Bash: cargo test --workspace","hook_events":[],"tab_focused":false},
-        {"pid":7857,"session_id":"0aaff2e7-df0e-450a-823c-a66903e5e37a","cwd":"/home/fxxx/projects/mrtdoku","name":"mrtdoku-9f","disk_status":"Idle","raw_status":"waiting","raw_waiting_for":"input needed","status_updated_at":1784456206468,"session_file_present":true,"process_live":true,"last_activity_at":1784456206468,"step":"input needed","hook_events":[],"tab_focused":false},
-        {"pid":40021,"session_id":"0b202dac-53b3-44ee-92a9-b269bc413d58","cwd":"/home/fxxx/projects/tcg-ultimate","name":"tcg-ultimate-2a","disk_status":"Busy","raw_status":"busy","raw_waiting_for":null,"status_updated_at":1784457049000,"session_file_present":true,"process_live":false,"last_activity_at":1784457049000,"step":"Edit: src/deck.rs","hook_events":[],"tab_focused":false}
+        {"pid":131419,"session_id":"e5cc6d48-a8c9-4b17-b619-ef3065154ec3","cwd":"/home/fxxx/projects/claude-overlay","name":"claude-overlay-4f","disk_status":"Idle","raw_status":"idle","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457048000,"session_file_present":true,"process_live":true,"last_activity_at":1784457048000,"step":"Wrote fleet-core/src/roster.rs","tab_focused":false},
+        {"pid":3994,"session_id":"06430595-0033-4d5f-b5b4-2fa8bac776d8","cwd":"/home/fxxx/projects/fastcull","name":"fastcull-7b","disk_status":"Busy","raw_status":"busy","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457000000,"session_file_present":true,"process_live":true,"last_activity_at":1784457000000,"step":"Bash: cargo test --workspace","tab_focused":false},
+        {"pid":7857,"session_id":"0aaff2e7-df0e-450a-823c-a66903e5e37a","cwd":"/home/fxxx/projects/mrtdoku","name":"mrtdoku-9f","disk_status":"Waiting","raw_status":"waiting","waiting_for":"input needed","raw_waiting_for":"input needed","status_updated_at":1784456206468,"session_file_present":true,"process_live":true,"last_activity_at":1784456206468,"step":"input needed","tab_focused":false},
+        {"pid":40021,"session_id":"0b202dac-53b3-44ee-92a9-b269bc413d58","cwd":"/home/fxxx/projects/tcg-ultimate","name":"tcg-ultimate-2a","disk_status":"Waiting","raw_status":"waiting","waiting_for":"Bash(rm -rf build/)","raw_waiting_for":"Bash(rm -rf build/)","status_updated_at":1784457010000,"session_file_present":true,"process_live":false,"last_activity_at":1784457010000,"step":"Bash(rm -rf build/)","tab_focused":false},
+        {"pid":52301,"session_id":"9c1f0a72-5d84-4e19-b0a6-1c7e2d3f4a5b","cwd":"/home/fxxx/projects/dotfiles","name":"dotfiles-3c","disk_status":"Shell","raw_status":"shell","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457006000,"session_file_present":true,"process_live":true,"last_activity_at":1784457006000,"step":"shell","tab_focused":false}
       ]},
       { "at": 1784457205000, "facts": [
-        {"pid":131419,"session_id":"e5cc6d48-a8c9-4b17-b619-ef3065154ec3","cwd":"/home/fxxx/projects/claude-overlay","name":"claude-overlay-4f","disk_status":"Idle","raw_status":"idle","raw_waiting_for":null,"status_updated_at":1784457048000,"session_file_present":true,"process_live":true,"last_activity_at":1784457048000,"step":"Wrote fleet-core/src/roster.rs","hook_events":[],"tab_focused":true},
-        {"pid":3994,"session_id":"06430595-0033-4d5f-b5b4-2fa8bac776d8","cwd":"/home/fxxx/projects/fastcull","name":"fastcull-7b","disk_status":"Busy","raw_status":"busy","raw_waiting_for":null,"status_updated_at":1784457000000,"session_file_present":true,"process_live":true,"last_activity_at":1784457204000,"step":"Bash: cargo test --workspace","hook_events":[],"tab_focused":false},
-        {"pid":7857,"session_id":"0aaff2e7-df0e-450a-823c-a66903e5e37a","cwd":"/home/fxxx/projects/mrtdoku","name":"mrtdoku-9f","disk_status":"Idle","raw_status":"waiting","raw_waiting_for":"input needed","status_updated_at":1784456206468,"session_file_present":true,"process_live":true,"last_activity_at":1784456206468,"step":"input needed","hook_events":[],"tab_focused":false},
-        {"pid":40021,"session_id":"0b202dac-53b3-44ee-92a9-b269bc413d58","cwd":"/home/fxxx/projects/tcg-ultimate","name":"tcg-ultimate-2a","disk_status":"Busy","raw_status":"busy","raw_waiting_for":null,"status_updated_at":1784457049000,"session_file_present":true,"process_live":false,"last_activity_at":1784457049000,"step":"Edit: src/deck.rs","hook_events":[],"tab_focused":false}
+        {"pid":131419,"session_id":"e5cc6d48-a8c9-4b17-b619-ef3065154ec3","cwd":"/home/fxxx/projects/claude-overlay","name":"claude-overlay-4f","disk_status":"Idle","raw_status":"idle","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457048000,"session_file_present":true,"process_live":true,"last_activity_at":1784457048000,"step":"Wrote fleet-core/src/roster.rs","tab_focused":true},
+        {"pid":3994,"session_id":"06430595-0033-4d5f-b5b4-2fa8bac776d8","cwd":"/home/fxxx/projects/fastcull","name":"fastcull-7b","disk_status":"Busy","raw_status":"busy","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457000000,"session_file_present":true,"process_live":true,"last_activity_at":1784457204000,"step":"Bash: cargo test --workspace","tab_focused":false},
+        {"pid":7857,"session_id":"0aaff2e7-df0e-450a-823c-a66903e5e37a","cwd":"/home/fxxx/projects/mrtdoku","name":"mrtdoku-9f","disk_status":"Busy","raw_status":"busy","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457205000,"session_file_present":true,"process_live":true,"last_activity_at":1784457205000,"step":"Edit: src/solver.rs","tab_focused":false},
+        {"pid":40021,"session_id":"0b202dac-53b3-44ee-92a9-b269bc413d58","cwd":"/home/fxxx/projects/tcg-ultimate","name":"tcg-ultimate-2a","disk_status":"Waiting","raw_status":"waiting","waiting_for":"Bash(rm -rf build/)","raw_waiting_for":"Bash(rm -rf build/)","status_updated_at":1784457010000,"session_file_present":true,"process_live":false,"last_activity_at":1784457010000,"step":"Bash(rm -rf build/)","tab_focused":false},
+        {"pid":52301,"session_id":"9c1f0a72-5d84-4e19-b0a6-1c7e2d3f4a5b","cwd":"/home/fxxx/projects/dotfiles","name":"dotfiles-3c","disk_status":"Busy","raw_status":"busy","waiting_for":null,"raw_waiting_for":null,"status_updated_at":1784457205000,"session_file_present":true,"process_live":true,"last_activity_at":1784457205000,"step":"Edit: zsh/.zshrc","tab_focused":false}
       ]}
     ]
   }
   ```
 
-  Note `theopengrid-4f` is present in frames 0 and 1 and absent from frame 2 onward: its session file was deleted when the user exited that session.
+  Five things in there are deliberate and easy to lose if the fixture is ever re-trimmed by hand:
 
-- [ ] **Step 2: Write the replay harness and the timeline assertions**
+  - `theopengrid-4f` is present in frames 0 and 1 and absent from frame 2 onward — its session file was deleted when the user exited that session. That is the only way to exercise rule 1.
+  - `mrtdoku-9f` has a `last_activity_at` 793.5 seconds older than frame 0. That is 4.4× `stall_after`, and it is what makes "a waiting session is never stalled" a real assertion rather than a tautology. It is also the fixture's cold-start subject: it was *already* blocked when the recording began, so the seeding in `Roster::tick` acknowledges it and it never notifies. A blocked session found at launch is a backlog, not an event.
+  - `tcg-ultimate-2a` still reads `"status":"waiting"` in frames 6 and 7, with `process_live` false. The process died holding its permission prompt open and nothing rewrote the file. Rule 2 must beat rule 3 there.
+  - `dotfiles-3c` writes `"status":"shell"` from frame 2 through frame 6 — the user typed `!` and dropped that session to a shell for 194 seconds. It must read `Idle` throughout and **never** `Done`, or every `!` anywhere raises a false alert 30 seconds later. It is also silent for 194s, past `stall_after`, and must still never read `Stalled`: rule 4 wins before rule 5 is ever consulted.
+  - Every session in frame 0 is a *pre-existing* one. Nothing in this fixture may assume an alert can be raised on frame 0 — the cold-start seeding acknowledges the whole frame. Every notification here is earned by a transition the roster actually watched happen.
+
+- [ ] **Step 2: Write the replay harness**
 
   Create `agent-fleet/tests/replay.rs`:
 
@@ -2267,6 +2230,11 @@ The checked-in fixture below was hand-trimmed from a live recording on **2026-07
   //! — the Phase 1 unit tests do that — but to FALSIFY our model of what Claude
   //! Code does. We are reading another program's undocumented files, so the risk
   //! is not "our logic is wrong" but "our model is wrong".
+  //!
+  //! That has already happened once, and it cost a subsystem. The spec recorded
+  //! `status` as two-valued, called it a verified finding, and designed around the
+  //! gap that implied. `status` is FOUR-valued. See the FALSIFICATION LOG at the
+  //! foot of this file.
   //!
   //! # When this test fails
   //!
@@ -2284,12 +2252,14 @@ The checked-in fixture below was hand-trimmed from a live recording on **2026-07
 
   const FIXTURE: &str = include_str!("fixtures/replay-2026-07-19.json");
 
-  /// Every `status` value we have ever observed Claude Code write.
+  /// Every `status` value Claude Code's status writer can emit — read off the
+  /// writer's own whitelist (`lGg = ["busy","shell","idle","waiting"]`, spec
+  /// section 3), not sampled from output, because sampling output is what
+  /// produced the two-valued error in the first place. Sampling missed
+  /// `waiting` once and `shell` twice.
   ///
-  /// Spec section 3 states this set is {busy, idle} and calls it a verified
-  /// finding. It is not — see FALSIFICATION 2. Add to this list only alongside a
-  /// dated FALSIFICATION LOG entry.
-  const KNOWN_STATUSES: &[&str] = &["busy", "idle", "waiting"];
+  /// Add to this list only alongside a dated FALSIFICATION LOG entry.
+  const KNOWN_STATUSES: &[&str] = &["busy", "shell", "idle", "waiting"];
 
   fn thresholds() -> Thresholds {
       // The config defaults from spec section 9.
@@ -2359,23 +2329,38 @@ The checked-in fixture below was hand-trimmed from a live recording on **2026-07
           .collect()
   }
 
+  /// Pulls one session's record out of one frame, for assertions about what was
+  /// on disk rather than about what we derived from it.
+  fn recorded(fx: &Fixture, frame: usize, name: &str) -> agent_fleet::record::RecordedFacts {
+      fx.frames[frame]
+          .facts
+          .iter()
+          .find(|f| f.name == name)
+          .unwrap_or_else(|| panic!("{name} is not in frame {frame}"))
+          .clone()
+  }
+
   #[test]
   fn the_fixture_has_the_shape_the_assertions_assume() {
       let r = replay();
       assert_eq!(r.frames, 8, "the assertions below are indexed against 8 frames");
-      assert_eq!(r.timeline.len(), 5, "five sessions were recorded");
+      assert_eq!(r.timeline.len(), 6, "six sessions were recorded");
   }
   ```
 
-- [ ] **Step 3: Run the harness and see it fail**
+- [ ] **Step 3: Run the harness and confirm the starting point**
 
   ```bash
   cd /home/fxxx/projects/agent-fleet && cargo test -p agent-fleet --test replay
   ```
 
-  Expected failure: `error[E0432]: unresolved import 'agent_fleet::record::Fixture'` if `pub mod record;` was missed in Task 7, otherwise the harness compiles and `the_fixture_has_the_shape_the_assertions_assume` passes. If it passes, that is the correct starting point — the falsification assertions in Step 4 are what must go red first.
+  Expected: `test result: ok. 1 passed; 0 failed`, alongside `warning: function 'track' is never used`, the same for `recorded`, and `warning: fields 'first_notify' and 'notify_total' are never read`. Step 4 uses all of them; `cargo test` does not fail on warnings, and the `-D warnings` gate is deliberately in Step 6 rather than here.
 
-- [ ] **Step 4: Add the timeline assertions and the falsification tests**
+  This step has no red phase to offer and should not pretend to — the shape check guards the fixture, not the model, and the fixture is checked in. The assertions that must go red first are the ones in Step 4.
+
+  If instead you get `error[E0432]: unresolved import 'agent_fleet::record::Fixture'`, `pub mod record;` was missed in Task 7 Step 3. If you get `assertion 'left == right' failed: left: 6, right: 8`, the fixture lost frames when it was pasted in — recount before continuing, because every index below depends on it. If you get `left: 5, right: 6`, a whole session was lost; most likely `dotfiles-3c`, which is the only one appended at the end of each frame.
+
+- [ ] **Step 4: Add the timeline assertions**
 
   Append to `agent-fleet/tests/replay.rs`:
 
@@ -2386,23 +2371,30 @@ The checked-in fixture below was hand-trimmed from a live recording on **2026-07
       assert_eq!(
           track(&r, "claude-overlay-4f"),
           vec!["Busy", "Busy", "Done", "Busy", "Busy", "Done", "Done", "Idle"],
-          "the happy path, plus the flap at frame 2 (FALSIFICATION 1)"
+          "the happy path, plus the flap at frame 2 (finding 1, still open)"
       );
   }
 
   #[test]
-  fn falsification_1_a_busy_idle_busy_flap_raises_a_spurious_done() {
-      // THE CENTRAL FALSIFICATION (spec 12 row 3).
+  fn finding_1_a_busy_idle_busy_flap_raises_a_spurious_done() {
+      // THE ONE FINDING STILL OPEN (spec 12 row 2).
       //
-      // We assume `busy -> idle` means "the turn finished and the user is wanted".
-      // The fixture shows claude-overlay-4f writing status:"idle" at frame 2
-      // (t+6s) and status:"busy" again at frame 3 (t+10s) with no user input in
-      // between — Claude Code goes idle between tool calls. A four-second idle
-      // window is therefore indistinguishable from a finished turn, and the panel
-      // flashes amber for one tick.
+      // We assume `busy -> idle` means "the turn finished and the user is
+      // wanted". The fixture shows claude-overlay-4f writing status:"idle" at
+      // frame 2 (t+6s) and status:"busy" again at frame 3 (t+10s) with no user
+      // input in between — Claude Code goes idle between tool calls. A
+      // four-second idle window is therefore indistinguishable from a finished
+      // turn, and the panel flashes amber for one tick.
       //
-      // The real finish is at frame 5 and lasts. So `Done` is correct eventually
-      // but not immediately, and the model as specified over-fires.
+      // The real finish is at frame 5 (t+50s) and it lasts. So `Done` is correct
+      // eventually but not immediately, and the model as specified over-fires.
+      //
+      // This is NOT the same shape of problem as the old one-tick `Blocked`
+      // defect that rule 3 fixed. That one under-reported a state that was
+      // genuinely stable on disk; this one faithfully reports a disk state that
+      // is genuinely transient. The fix, if it is ever needed, is a minimum idle
+      // duration in `derive` — which delays every honest `Done` by the same
+      // amount, and that is why it has not been made.
       let r = replay();
       let states = track(&r, "claude-overlay-4f");
 
@@ -2413,27 +2405,35 @@ The checked-in fixture below was hand-trimmed from a live recording on **2026-07
       assert_eq!(
           dones, 3,
           "one spurious Done (frame 2) plus the real one held across frames 5-6. \
-           If this count rises, Claude Code is flapping more and `derive` needs a \
-           minimum-idle-duration before promoting to Done."
+           If this count rises, Claude Code is flapping more than it did here and \
+           `derive` needs a minimum-idle-duration before promoting to Done."
       );
 
       // The saving grace, and the reason this is a finding rather than a blocker:
-      // the flap never survives long enough to escalate.
-      assert!(
-          r.first_notify.get("claude-overlay-4f").copied() == Some(6),
-          "the spurious Done at frame 2 must never reach escalate_after (30s); \
-           only the real Done at frame 5 escalates, at frame 6"
+      // the flap never survives long enough to escalate. Leaving `Done` under its
+      // own steam at frame 3 counts as an acknowledgment, so the real `Done` at
+      // frame 5 opens a fresh generation with a fresh ladder.
+      assert_eq!(
+          r.first_notify.get("claude-overlay-4f").copied(),
+          Some(6),
+          "the spurious Done lives 4s, far under escalate_after (30s); only the \
+           real Done at frame 5 escalates, and it does so at frame 6 — t+200s, \
+           150s after entering the state"
       );
   }
 
   #[test]
-  fn falsification_2_claude_code_writes_a_third_status_value() {
-      // Spec section 3 lists "No distinct blocked status exists -- only busy/idle
-      // are written" as a VERIFIED FINDING. It is wrong.
+  fn rule_3_a_waiting_session_reads_blocked_not_done() {
+      // Spec section 3 once listed "no distinct blocked status exists -- only
+      // busy/idle are written" as a VERIFIED FINDING. It was false, and the
+      // correction is now in the spec: the writer validates against
+      // `lGg = ["busy","shell","idle","waiting"]`, with `waitingFor` naming the
+      // reason.
       //
       // mrtdoku-9f (pid 7857, Claude Code 2.1.214) was observed on 2026-07-19
-      // with `"status":"waiting","waitingFor":"input needed"` — a third value,
-      // and precisely the Blocked signal the spec says requires hooks to detect.
+      // with `"status":"waiting","waitingFor":"input needed"`. Rule 3 turns that
+      // straight into `Blocked` — red, "answer me" — with no inference, no second
+      // data source, and no ambiguity with `Stalled`.
       let r = replay();
       let fx: Fixture = serde_json::from_str(FIXTURE).expect("fixture parses");
 
@@ -2445,68 +2445,87 @@ The checked-in fixture below was hand-trimmed from a live recording on **2026-07
       assert_eq!(waiting.name, "mrtdoku-9f");
       assert_eq!(waiting.raw_waiting_for.as_deref(), Some("input needed"));
 
-      // And here is what it costs us today: a session actively waiting on the
-      // user reads as Done (amber, "finished") rather than Blocked (red,
-      // "answer me"). Wrong colour, wrong urgency, right attention bit.
       assert_eq!(
           track(&r, "mrtdoku-9f"),
-          vec!["Done"; 8],
-          "status:waiting currently degrades to Idle, hence Done"
-      );
-
-      // The fix is a Phase 2 change (extend the status parse) plus a Phase 1
-      // change (a DiskStatus::Waiting arm mapping to Blocked). It is deliberately
-      // NOT made here: this phase records the finding, the reviewer decides.
-  }
-
-  #[test]
-  fn falsification_3_blocked_survives_only_one_tick_without_a_fresh_hook() {
-      // Transition rule 3 fires only when `hook_events` is non-empty. A
-      // Notification hook lands once; on the next tick there are no events, so
-      // the session falls through to rule 5 and reads Busy again — because a
-      // blocked session still has `status:"busy"` on disk.
-      //
-      // Result: a permission prompt flashes red for one tick and then hides. That
-      // defeats the entire purpose of installing hooks.
-      //
-      // THE FIX (Phase 1): `derive` must keep `Blocked` sticky until contradicted
-      // by a `Stop` hook, a disk_status change, or fresh `last_activity_at`.
-      //
-      // IF THIS TEST FAILS because Blocked is now sticky, that is the intended
-      // improvement: update the expectation below to
-      //   ["-", "-", "Busy", "Blocked", "Blocked", "Done", "Failed", "Failed"]
-      // and add a dated entry to the FALSIFICATION LOG. Do not weaken it.
-      let r = replay();
-      assert_eq!(
-          track(&r, "tcg-ultimate-2a"),
-          vec!["-", "-", "Busy", "Blocked", "Busy", "Done", "Failed", "Failed"],
-          "frame 4 dropping back to Busy is the defect"
+          vec![
+              "Blocked", "Blocked", "Blocked", "Blocked", "Blocked", "Blocked",
+              "Blocked", "Busy",
+          ],
+          "blocked from first sight until the user answers it at frame 7"
       );
   }
 
   #[test]
-  fn hook_events_resolve_by_recency_not_by_type() {
-      // Frame 5 delivers a Notification (t+48s) and a Stop (t+49s) in the same
-      // tick, on a session whose disk_status is still Busy. Only rule 3 can
-      // produce Done here, and only if it picks the chronologically last event.
-      // Type-priority would leave it Blocked after it had already finished.
+  fn rule_3_keeps_blocked_stable_for_as_long_as_claude_is_waiting() {
+      // THE FIX FOR THE OLD ONE-TICK DEFECT, asserted directly.
+      //
+      // `Blocked` used to be reachable only through a drained event stream, so it
+      // survived exactly one tick: the events were consumed, the next tick found
+      // none, and a blocked session still read status:"busy" on disk, so it fell
+      // through to rule 5. A permission prompt flashed red once and then hid.
+      //
+      // Keying `Blocked` to the session file instead means it persists for
+      // exactly as long as Claude is actually waiting on you. tcg-ultimate-2a
+      // opens a tool-permission prompt at frame 3 (t+10s) and it is still open at
+      // frames 4 and 5 (t+45s, t+50s) — three consecutive ticks across 40
+      // seconds, which is long enough to escalate. The old model read frame 4 as
+      // `Busy` and escalated nothing.
       let r = replay();
+      let states = track(&r, "tcg-ultimate-2a");
+
       assert_eq!(
-          track(&r, "tcg-ultimate-2a")[5],
-          "Done",
-          "the later Stop must beat the earlier Notification"
+          states,
+          vec!["-", "-", "Busy", "Blocked", "Blocked", "Blocked", "Failed", "Failed"],
+          "frame 4 staying Blocked is the whole point of rule 3"
+      );
+      assert_eq!(
+          r.first_notify.get("tcg-ultimate-2a").copied(),
+          Some(4),
+          "and staying long enough to cross the 30s rung is what the one-tick \
+           version could never do"
+      );
+
+      // The reason travels with the state: `waitingFor` is the step text, so the
+      // row says what it is waiting for rather than merely that it is waiting.
+      let fx: Fixture = serde_json::from_str(FIXTURE).expect("fixture parses");
+      let blocked = recorded(&fx, 4, "tcg-ultimate-2a");
+      assert_eq!(blocked.raw_waiting_for.as_deref(), Some("Bash(rm -rf build/)"));
+      assert_eq!(
+          blocked.step, "Bash(rm -rf build/)",
+          "rule 3 renders `waiting_for` as the step"
+      );
+  }
+
+  #[test]
+  fn a_blocked_session_is_never_stalled() {
+      // Rule 3 precedes rule 5, and rule 5 only fires on `disk_status == Busy`.
+      //
+      // mrtdoku-9f has been silent since 793.5s before frame 0 — 4.4x
+      // `stall_after` (180s) at the very first tick, and 5.5x it by frame 6 —
+      // yet it never reads `Stalled`, because a session waiting on you is not a
+      // session that has gone quiet.
+      //
+      // This makes spec 12 row 3's mitigation checkable rather than merely
+      // asserted in prose: the stall threshold's false-positive rate is bounded
+      // because the genuinely blocked case reports itself.
+      let r = replay();
+      assert!(
+          !track(&r, "mrtdoku-9f").contains(&"Stalled"),
+          "a waiting session must never be misread as a stalled one"
       );
   }
 
   #[test]
   fn a_long_tool_call_produces_a_stalled_that_self_clears() {
-      // fastcull-7b runs `cargo test --workspace` for 200 seconds with no
-      // transcript writes. It crosses stall_after (180s) at frame 6 and recovers
-      // at frame 7 when the command returns.
+      // fastcull-7b runs `cargo test --workspace` with no transcript writes at
+      // all. It is still under stall_after (180s) at frame 5 (t+50s), over it at
+      // frame 6 (t+200s), and recovers at frame 7 when the command returns and
+      // the transcript moves again.
       //
-      // This is spec 12 row 4 observed live: Stalled is a false positive on long
-      // tool calls. It is amber, not red, and it self-clears — acceptable, and
-      // moot once hooks are installed.
+      // This is spec 12 row 3 observed live: `Stalled` is a false positive on
+      // long tool calls. It is amber rather than red, it self-clears, and — see
+      // `a_blocked_session_is_never_stalled` — it is not competing with the
+      // genuinely blocked case, which reports itself as `waiting`.
       let r = replay();
       assert_eq!(
           track(&r, "fastcull-7b"),
@@ -2514,34 +2533,95 @@ The checked-in fixture below was hand-trimmed from a live recording on **2026-07
       );
       assert!(
           !r.first_notify.contains_key("fastcull-7b"),
-          "the Stalled lasted 5s, well under escalate_after -- no notification"
+          "the Stalled lasted 5s, frame 6 to frame 7 — well under escalate_after"
       );
   }
 
   #[test]
   fn a_session_file_disappearing_drops_the_row() {
       // theopengrid-4f is enumerated in frames 0-1 and gone from frame 2 onward:
-      // the user exited that session and Claude Code removed its file.
+      // the user exited that session and Claude Code removed its file. Rule 1.
+      //
+      // Frame 0 reads `Done` and frame 1 reads `Idle`, which is the cold start
+      // (spec 5) visible in the timeline: it had finished long before the
+      // recording began, so the first tick seeds it acknowledged. The state on
+      // frame 0 stays honestly `Done` — seeding silences the alert, it does not
+      // rewrite the derivation — and rule 7 settles it to `Idle` on the very
+      // next tick, now that there is a `prev` carrying the ack.
       let r = replay();
       assert_eq!(
           track(&r, "theopengrid-4f"),
-          vec!["Done", "Done", "-", "-", "-", "-", "-", "-"]
+          vec!["Done", "Idle", "-", "-", "-", "-", "-", "-"]
       );
       assert!(
           !r.first_notify.contains_key("theopengrid-4f"),
-          "a session that left must not notify afterwards"
+          "a session that finished before we started watching must never notify"
       );
   }
 
   #[test]
+  fn rule_4_a_shell_session_reads_idle_and_never_done() {
+      // THE FALSE-ALERT-ON-EVERY-`!` GUARD.
+      //
+      // `shell` means the user has dropped that session to a shell — they are
+      // sitting *in* it. Folding it into `Idle` and letting it fall through to
+      // rule 8 would raise `Done`, then amber, then a desktop notification 30
+      // seconds later, every single time anyone types `!` in any session. A
+      // session you are personally using must never ask for your attention.
+      //
+      // dotfiles-3c goes busy -> shell at frame 2 (t+6s) and stays there until
+      // frame 7 (t+205s). That is 194 seconds: far past escalate_after (30s), so
+      // a leaked `Done` here would certainly have notified.
+      let r = replay();
+      let states = track(&r, "dotfiles-3c");
+
+      assert_eq!(
+          states,
+          vec!["Busy", "Busy", "Idle", "Idle", "Idle", "Idle", "Idle", "Busy"],
+          "rule 4: shell is Idle, and Busy -> Shell must not pass through Done"
+      );
+      assert!(
+          !states.contains(&"Done"),
+          "a session dropped to a shell has not finished anything"
+      );
+      assert!(
+          !r.first_notify.contains_key("dotfiles-3c"),
+          "and it must never raise a notification, which is the entire point of rule 4"
+      );
+
+      // Rule 4 also outranks rule 5, which matters because a shell session
+      // writes nothing: dotfiles-3c is silent for 194s, comfortably past
+      // stall_after (180s), and must still never read `Stalled`.
+      assert!(
+          !states.contains(&"Stalled"),
+          "rule 4 wins before the stall rule is ever consulted"
+      );
+
+      // And the status really was `shell` on disk, not something we inferred.
+      let fx: Fixture = serde_json::from_str(FIXTURE).expect("fixture parses");
+      let shell = recorded(&fx, 4, "dotfiles-3c");
+      assert_eq!(shell.raw_status, "shell");
+      assert_eq!(shell.disk_status, "Shell");
+      assert_eq!(shell.raw_waiting_for, None, "a shell session waits for nothing");
+  }
+
+  #[test]
   fn a_dead_process_stays_failed_while_its_session_file_remains() {
-      // tcg-ultimate-2a dies mid-turn at frame 6, leaving `status:"busy"` on
-      // disk. Liveness governs, never the status field (spec 6). Failed persists
-      // for as long as the stale file does.
+      // tcg-ultimate-2a dies at frame 6 while its permission prompt is still
+      // open, so the file it leaves behind still reads `status:"waiting"`. Rule 2
+      // precedes rule 3: liveness governs, never the status field (spec 6, 10).
+      // `Failed` then persists for as long as the stale file does.
       let r = replay();
       let states = track(&r, "tcg-ultimate-2a");
-      assert_eq!(states[6], "Failed");
+      assert_eq!(states[5], "Blocked", "alive, and waiting on the user");
+      assert_eq!(states[6], "Failed", "dead, though the file still says waiting");
       assert_eq!(states[7], "Failed", "a crash is worth noticing even late");
+
+      let fx: Fixture = serde_json::from_str(FIXTURE).expect("fixture parses");
+      let dead = recorded(&fx, 6, "tcg-ultimate-2a");
+      assert_eq!(dead.raw_status, "waiting", "the file is stale, not rewritten");
+      assert!(!dead.process_live);
+      assert!(dead.session_file_present, "rule 1 would have dropped it otherwise");
   }
 
   #[test]
@@ -2556,6 +2636,27 @@ The checked-in fixture below was hand-trimmed from a live recording on **2026-07
 
   #[test]
   fn escalation_fires_once_per_attention_generation() {
+      // TWO notifications across the fixture's 205 seconds, each the first rung
+      // of its own ladder. Worked from the frame timestamps and the spec section
+      // 8 rungs (t+30s notify, t+5m re-notify), measured from `entered_at`:
+      //
+      //   tcg-ultimate-2a  Blocked from frame 3, t+10s
+      //                      -> 30s rung crossed at frame 4 (35s)     notify @ 4
+      //   claude-overlay-4f  Done from frame 5, t+50s
+      //                      -> 30s rung crossed at frame 6 (150s)    notify @ 6
+      //
+      // Everything else is calm, seeded, acknowledged, or gone before 30s:
+      //   mrtdoku-9f         Blocked from frame 0 — but it was ALREADY blocked
+      //                      when we started, so the cold-start seeding acked it
+      //                      (spec 5). It holds Blocked for 205s and never
+      //                      notifies. This is the seeding earning its keep: the
+      //                      alternative is shouting about a prompt that has been
+      //                      sitting there since before launch.
+      //   claude-overlay-4f  the frame-2 flap Done lived 4s
+      //   dotfiles-3c        Idle via rule 4 for 194s; Idle never escalates
+      //   fastcull-7b        Stalled only for frames 6-7, 5s
+      //   theopengrid-4f     seeded at frame 0, dropped at frame 2
+      //   tcg-ultimate-2a    Failed from frame 6 (t+200s), 5s before the end
       let r = replay();
       let firsts: Vec<(&str, usize)> = r
           .first_notify
@@ -2565,21 +2666,39 @@ The checked-in fixture below was hand-trimmed from a live recording on **2026-07
 
       assert_eq!(
           firsts,
-          vec![("claude-overlay-4f", 6), ("mrtdoku-9f", 4)],
-          "only the two sessions whose attention state outlived escalate_after"
+          vec![("claude-overlay-4f", 6), ("tcg-ultimate-2a", 4)],
+          "only the two episodes that BOTH began under observation and outlived \
+           escalate_after (30s)"
       );
       assert_eq!(
           r.notify_total, 2,
-          "no re-notification: renotify_after is 300s and the fixture spans 205s"
+          "one notification each and no re-notification: renotify_after is 300s, \
+           and the longest unacknowledged episode in the fixture reaches 150s — \
+           claude-overlay-4f, done at frame 5 and looked at on frame 7"
       );
   }
 
   #[test]
   fn every_raw_status_in_the_fixture_is_one_we_know_about() {
-      // THE DRIFT CANARY. Re-record this fixture against each new Claude Code
-      // release; a new status value fails here loudly instead of being silently
-      // coerced to Idle by the tolerant parser.
+      // THE DRIFT CANARY.
+      //
+      // This test exists because the two-valued assumption SHIPPED. Spec section
+      // 3 recorded `status` as `{busy, idle}` and labelled it a verified finding;
+      // a whole subsystem was designed around the blocked-detection gap that
+      // implied; and it was simply wrong. Nobody had sampled a blocked session.
+      // The tolerant parser would have gone on quietly coercing `waiting` to
+      // `Idle` and painting that row amber-and-finished forever, because a value
+      // the reader does not recognise looks exactly like a value it does.
+      //
+      // So: re-record this fixture against every new Claude Code release. A
+      // status value outside KNOWN_STATUSES fails HERE, loudly, as a red test —
+      // instead of becoming a silently mis-rendered row that nobody has any
+      // reason to go and look at. That is the whole mechanism (spec section 12,
+      // "unknown enum values must be loud"). Do not delete this test, and do not
+      // add to KNOWN_STATUSES without a dated FALSIFICATION LOG entry saying what
+      // the new value means.
       let fx: Fixture = serde_json::from_str(FIXTURE).expect("fixture parses");
+
       let seen: BTreeSet<&str> = fx
           .frames
           .iter()
@@ -2589,37 +2708,123 @@ The checked-in fixture below was hand-trimmed from a live recording on **2026-07
       for s in &seen {
           assert!(
               KNOWN_STATUSES.contains(s),
-              "Claude Code wrote an unknown session status {s:?}. This is a \
-               MODEL FALSIFICATION, not a test bug. Add a dated FALSIFICATION LOG \
-               entry, decide how it maps to DiskStatus, then add it to \
-               KNOWN_STATUSES. Seen in this fixture: {seen:?}"
+              "Claude Code wrote an unknown session status {s:?}. This is a MODEL \
+               FALSIFICATION, not a test bug. Add a dated FALSIFICATION LOG entry, \
+               decide how it maps to DiskStatus, then add it to KNOWN_STATUSES. \
+               Seen in this fixture: {seen:?}"
           );
       }
-      assert!(
-          seen.contains("waiting"),
-          "the checked-in fixture must keep documenting FALSIFICATION 2"
-      );
+
+      // The canary only has teeth while the fixture keeps exercising all four
+      // values. A re-recording that happened to catch no blocked session — or no
+      // shell session — must not be allowed to silently narrow what this test
+      // covers. `shell` is the cautionary one: sampling live files missed it
+      // twice.
+      for expected in KNOWN_STATUSES {
+          assert!(
+              seen.contains(expected),
+              "the fixture no longer exercises status {expected:?}. Re-record until \
+               it does rather than checking in a fixture that under-covers — that \
+               is exactly how {expected:?} got missed the first time."
+          );
+      }
+
+      for (i, frame) in fx.frames.iter().enumerate() {
+          for f in &frame.facts {
+              // The parse must agree with the bytes. A raw value we know about
+              // whose `disk_status` came out "Idle" is the same silent coercion
+              // one layer earlier: the reader lost it on the way in.
+              let expected = match f.raw_status.as_str() {
+                  "busy" => "Busy",
+                  "shell" => "Shell",
+                  "idle" => "Idle",
+                  "waiting" => "Waiting",
+                  other => panic!(
+                      "frame {i}, {}: unknown raw status {other:?} — add it to \
+                       KNOWN_STATUSES and to this match, with a FALSIFICATION LOG \
+                       entry",
+                      f.name
+                  ),
+              };
+              assert_eq!(
+                  f.disk_status, expected,
+                  "frame {i}, {}: raw status {:?} parsed to {:?}",
+                  f.name, f.raw_status, f.disk_status
+              );
+
+              // And from the writer itself (spec section 3): `waitingFor` is set
+              // if and only if `status == "waiting"`. If that stops holding, the
+              // reason string has moved and rule 3's step text is wrong.
+              assert_eq!(
+                  f.raw_status == "waiting",
+                  f.raw_waiting_for.is_some(),
+                  "frame {i}, {}: status {:?} carries waitingFor {:?}",
+                  f.name,
+                  f.raw_status,
+                  f.raw_waiting_for
+              );
+          }
+      }
   }
 
   // ---------------------------------------------------------------------------
   // FALSIFICATION LOG
   //
-  // Append one entry per discovery. Never delete an entry.
+  // Append one entry per discovery. Never delete an entry, and never delete the
+  // history from a resolved one — the record of having been wrong is the point.
   //
   // 2026-07-19  Claude Code 2.1.207 / 2.1.214 / 2.1.215
-  //   1. busy -> idle -> busy flapping. Sessions write status:"idle" between tool
-  //      calls, so a 4s gap is indistinguishable from a finished turn. Produces a
-  //      spurious Done that self-clears. Never escalates (well under 30s), so it
-  //      is cosmetic today. Fix if it worsens: minimum idle duration in `derive`.
-  //   2. status:"waiting" exists, with a companion "waitingFor" string
-  //      ("input needed"). Spec section 3's "only busy/idle are written" is FALSE
-  //      as of 2.1.214. This is the Blocked signal the spec claims needs hooks.
-  //      Today it degrades to Idle -> Done: right attention bit, wrong severity.
-  //      Fix: DiskStatus::Waiting (Phase 1) + parse arm (Phase 2) -> Blocked.
-  //   3. Blocked survives exactly one tick. Rule 3 only fires on a non-empty
-  //      hook_events, and a blocked session still reads status:"busy" on disk, so
-  //      the next tick falls through to rule 5. Fix: make Blocked sticky in
-  //      `derive` until a Stop hook, a disk_status change, or fresh activity.
+  //
+  //   1. OPEN — busy -> idle -> busy flapping.
+  //      Sessions write status:"idle" between tool calls, so a 4s gap on disk is
+  //      indistinguishable from a finished turn. Produces a spurious `Done` that
+  //      self-clears one tick later. It never escalates — 4s against a 30s rung —
+  //      so today it costs exactly one tick of amber in the panel and nothing
+  //      else. Still open because the fix is not free: a minimum idle duration in
+  //      `derive` delays every honest `Done` by the same amount. Revisit if the
+  //      Done count in `finding_1_...` rises above 3 on a fresh recording, which
+  //      would mean Claude Code is flapping more than it did here.
+  //
+  //   2. RESOLVED — spec corrected, `DiskStatus` is FOUR-valued.
+  //      Spec section 3 recorded "only busy/idle are written" as a VERIFIED
+  //      FINDING. It was false. The status writer validates against its own
+  //      whitelist, `lGg = ["busy","shell","idle","waiting"]`. Confirmed by
+  //      reading the writer in 2.1.215 rather than by sampling output: sampling
+  //      live files missed `waiting` once and `shell` twice, which is exactly how
+  //      the error survived a spec self-review.
+  //      `waiting` carries a companion `waitingFor` string — "input needed",
+  //      "sandbox request", "dialog open", "worker request", or whatever dialog
+  //      happens to be open, which is where a tool-permission prompt surfaces.
+  //      `shell` means the user has dropped that session to a shell with `!` and
+  //      is sitting in it.
+  //      Resolution: `DiskStatus::{Shell, Waiting}` (Phase 1), the parse arms and
+  //      `SessionMeta::waiting_for` (Phase 2), and transition rules 3 and 4 (spec
+  //      section 5). Asserted by `rule_3_a_waiting_session_reads_blocked_not_done`
+  //      and `rule_4_a_shell_session_reads_idle_and_never_done`, and one layer
+  //      down by the drift canary above.
+  //      Rule 4 is the half that is easy to under-rate: without it `shell` folds
+  //      into `Idle`, falls through to rule 8, and raises `Done` plus a desktop
+  //      notification thirty seconds after anyone types `!` in any session.
+  //      The lesson is now spec section 12: a field's observed values are not its
+  //      domain, and enumerating a domain means reading the writer.
+  //
+  //   3. RESOLVED by rule 3 — `Blocked` is stable, not one tick long.
+  //      `Blocked` used to be reachable only through a hook-driven event stream,
+  //      so it survived exactly one tick: the events drained, the next tick found
+  //      none, and a blocked session still read status:"busy" on disk, so it fell
+  //      through to rule 5. A permission prompt flashed red once and then hid,
+  //      which defeated the purpose of the layer that produced it.
+  //      Resolution: rule 3 keys `Blocked` to the session file
+  //      (`disk_status == Waiting`), so it persists for exactly as long as Claude
+  //      is waiting. Asserted by
+  //      `rule_3_keeps_blocked_stable_for_as_long_as_claude_is_waiting`:
+  //      tcg-ultimate-2a holds `Blocked` across frames 3-5 — 40s, three ticks —
+  //      and escalates at frame 4. The old model read frame 4 as `Busy` and
+  //      notified nothing.
+  //      Consequence: once findings 2 and 3 landed, the event layer bought
+  //      nothing the session file did not already say, and it was cut from v1
+  //      (spec section 2). agent-fleet is now unconditionally read-only on
+  //      ~/.claude, which is a property that defends itself.
   // ---------------------------------------------------------------------------
   ```
 
@@ -2629,9 +2834,40 @@ The checked-in fixture below was hand-trimmed from a live recording on **2026-07
   cd /home/fxxx/projects/agent-fleet && cargo test -p agent-fleet --test replay -- --nocapture
   ```
 
-  Expected: **11 passed**, assuming Phase 1 implemented the transition rules exactly as spec §5 states them.
+  Expected: `test result: ok. 13 passed; 0 failed`, assuming Phase 1 implemented the eight transition rules exactly as spec §5 states them.
 
-  If `falsification_3_blocked_survives_only_one_tick_without_a_fresh_hook` fails with `left: "Blocked", right: "Busy"` at index 4, Phase 1 made Blocked sticky. That is the better behaviour — update the expectation as the comment instructs and add a dated FALSIFICATION LOG entry saying so. **Any other failure means a real disagreement between Phase 1 and spec §5; stop and reconcile them rather than editing the fixture.**
+  The full asserted timeline, for checking by eye:
+
+  | frame | `at` | claude-overlay-4f | dotfiles-3c | fastcull-7b | mrtdoku-9f | tcg-ultimate-2a | theopengrid-4f |
+  |---|---|---|---|---|---|---|---|
+  | 0 | t+0s | Busy | Busy | Busy | **Blocked** | – | Done |
+  | 1 | t+2s | Busy | Busy | Busy | **Blocked** | – | Idle |
+  | 2 | t+6s | Done | Idle | Busy | **Blocked** | Busy | – |
+  | 3 | t+10s | Busy | Idle | Busy | **Blocked** | **Blocked** | – |
+  | 4 | t+45s | Busy | Idle | Busy | **Blocked** | **Blocked** ! | – |
+  | 5 | t+50s | Done | Idle | Busy | **Blocked** | **Blocked** | – |
+  | 6 | t+200s | Done ! | Idle | Stalled | **Blocked** | Failed | – |
+  | 7 | t+205s | Idle | Busy | Busy | Busy | Failed | – |
+
+  `!` marks a frame that emitted a notification. **Two notifications total**, at frames 4 and 6 — and no re-notification, because the longest unacknowledged episode reaches 150s against a `renotify_after` of 300s.
+
+  Two entries in that table are worth pausing on, because both are cold start (spec §5) showing through:
+
+  - **`theopengrid-4f` reads `Done` then `Idle`.** It finished long before the recording began, so the first tick seeds it acknowledged and rule 7 settles it one tick later. It never alerts.
+  - **`mrtdoku-9f` holds `Blocked` for seven frames and never fires a `!`.** It was already blocked at frame 0, so it is backlog, not news. Only `tcg-ultimate-2a`, which becomes blocked at frame 3 *while the roster is watching*, escalates.
+
+  Common failures and what each one means:
+
+  - `rule_3_keeps_blocked_stable_for_as_long_as_claude_is_waiting` fails with `left: "Done", right: "Blocked"` at index 4 → `classify` has no rule 3, so `Waiting` falls all the way through to rule 8. Rule 3 sits between rules 2 and 4.
+  - `rule_3_a_waiting_session_reads_blocked_not_done` fails with a timeline of `"Done"` → Phase 2's status parse has no `waiting` arm, so `DiskStatus::Waiting` never reaches the core at all. Fix Phase 2, not this test.
+  - `rule_4_a_shell_session_reads_idle_and_never_done` fails with `left: "Done", right: "Idle"` at index 2 → either `classify` has no rule 4, or `RecordedFacts::to_facts` has no `"Shell"` arm and its tolerant `_ => DiskStatus::Idle` swallowed the value before the core ever saw it. Check the loader first: it fails silently, the rule does not.
+  - `a_blocked_session_is_never_stalled` fails → rule 5 is being evaluated before rule 3.
+  - `a_dead_process_stays_failed_...` fails with `left: "Blocked", right: "Failed"` at index 6 → rule 3 is being evaluated before rule 2. Liveness always wins.
+  - `escalation_fires_once_per_attention_generation` reports more than 2 notifications → either `escalate` is firing on every tick past the rung rather than once (i.e. `notified_at` is not being written back into the roster), or `Roster::tick` is not seeding the first tick acknowledged and `mrtdoku-9f` is now shouting about a prompt that predates the recording.
+  - `a_session_file_disappearing_drops_the_row` fails with `left: "Done", right: "Idle"` at index 1 → the same missing cold-start seeding, seen from the other end.
+  - `every_raw_status_in_the_fixture_is_one_we_know_about` fails → read its message. It is the one failure here that is never a code bug.
+
+  **Any other failure is a real disagreement between Phase 1 and spec §5. Stop and reconcile them rather than editing the fixture.**
 
 - [ ] **Step 6: Run the full workspace green and commit**
 
@@ -2644,9 +2880,15 @@ The checked-in fixture below was hand-trimmed from a live recording on **2026-07
   ```bash
   cd /home/fxxx/projects/agent-fleet && git add agent-fleet/tests && git commit -m "Add the replay test: assert the state timeline against recorded real sessions
 
-Records three model falsifications found during capture on 2026-07-19:
-busy/idle flapping, an undocumented status:waiting value, and Blocked
-surviving only a single tick."
+Thirteen assertions over six real sessions and eight frames. Confirms that rule 3
+holds Blocked for as long as the session file says waiting, that rule 4 keeps a
+shell session Idle so typing ! never raises a false alert, that liveness still
+beats both, and that a waiting session is never misread as stalled. Two
+notifications fire, at frames 4 and 6; the sessions that were already asking for
+something at frame 0 stay silent, which is the cold-start seeding.
+
+Carries one open finding -- busy/idle/busy flapping raising a spurious Done --
+and the drift canary that did not exist when status was assumed two-valued."
   ```
 
 ---
@@ -2692,9 +2934,24 @@ A replay fixture can only prove we behave consistently against what we recorded.
   Check each line against Step 1's table:
 
   - a session showing `busy` on disk must print `Busy`
-  - a session showing `idle` on disk must print `Done` (unacknowledged), **not** `Idle`
-  - **a session showing `waiting` on disk will print `Done`** — this is FALSIFICATION 2 live. If you have such a session, confirm it prints `Done` and note it. It should ideally be `Blocked`.
+  - a session showing `idle` on disk must print `Done` on that first line — the derived state is honest even though the cold-start seeding has already silenced its alert
+  - **a session showing `waiting` on disk must print `Blocked`**, and its step text must be that session file's `waitingFor` string verbatim — `input needed`, `dialog open`, or whatever prompt is actually open. Check the two against each other:
+
+    ```bash
+    grep -o '"status":"waiting"\|"waitingFor":"[^"]*"' ~/.claude/sessions/*.json
+    ```
+
+    This is FALSIFICATION 2 confirmed live, from the other side: the spec once said this state was unreachable from the filesystem, and an entire hook subsystem existed to work around that. If such a session prints `Done`, **stop** — rule 3 is missing or is ordered below rule 8, and the correction has not actually landed in the code.
+  - **a session showing `shell` on disk must print `Idle`**, and must still be printing `Idle` a minute later with no `!` line against it. Drop one of your sessions to a shell by typing `!`, leave it there, and watch. A `Done` here is rule 4 missing, and it means every `!` anyone types raises a false alert 30 seconds later.
   - the count of `+` lines must equal the number of files in `~/.claude/sessions/`
+
+  Then keep watching for one more tick. Every session that printed `Done` on the opening roster should immediately print:
+
+  ```
+  18:30:01  ~  theopengrid-4f       pid 14188   Done -> Idle     Wrote server/src/main.rs
+  ```
+
+  That is the cold start (spec §5) working, **not** a bug: those sessions finished before the panel existed, so their alerts are seeded acknowledged and rule 7 settles them to `Idle` on the second tick. If instead they stay `Done` and start firing `!` lines 30 seconds later, `Roster::tick` is not seeding the first tick and you are about to get a wall of amber every launch.
 
   If a name, pid or cwd is wrong, the bug is in Phase 2's `discover`. If the *state* is wrong, the bug is in Phase 1's `derive`.
 
@@ -2714,9 +2971,9 @@ A replay fixture can only prove we behave consistently against what we recorded.
 
   Those two lines together are the phase deliverable: a real transition detected from the filesystem, and a real escalation fired from a time-based timer with no filesystem event to trigger it.
 
-- [ ] **Step 4: Watch for the flap (FALSIFICATION 1) and confirm the timeout tick**
+- [ ] **Step 4: Watch for the flap (FALSIFICATION 1, the one still open) and confirm the timeout tick**
 
-  Keep watching a busy session for a minute or two. Look for `Busy -> Done` immediately followed by `Done -> Busy` a few seconds later, with no input from you. Every occurrence is FALSIFICATION 1 in the wild. Count them over a couple of minutes and note the number — if a spurious `Done` ever survives past 30 seconds and produces a `!` line, the model needs the minimum-idle-duration fix and that must be raised before Phase 6 renders any of this.
+  Keep watching a busy session for a minute or two. Look for `Busy -> Done` immediately followed by `Done -> Busy` a few seconds later, with no input from you. Every occurrence is FALSIFICATION 1 in the wild — the only entry in the log that is still open. Count them over a couple of minutes and note the number — if a spurious `Done` ever survives past 30 seconds and produces a `!` line, the model needs the minimum-idle-duration fix and that must be raised before Phase 6 renders any of this.
 
   Separately, confirm the loop wakes without filesystem events: with **every** session idle and nothing writing to `~/.claude`, a `Stalled` or a `!` escalation line must still eventually appear on schedule. If nothing ever fires when the disk is quiet, `TICK_TIMEOUT` is not being honoured.
 
@@ -2742,7 +2999,9 @@ A replay fixture can only prove we behave consistently against what we recorded.
   grep -o '"raw_status":"[^"]*"' /tmp/af-fresh.json | sort -u
   ```
 
-  Expected: only `busy`, `idle` and `waiting`. **Anything else is a new falsification** — add it to the FALSIFICATION LOG in `agent-fleet/tests/replay.rs`, add it to `KNOWN_STATUSES`, and decide how it should map before continuing to Phase 4.
+  Expected: only `busy`, `idle`, `shell` and `waiting`. **Anything else is a new falsification** — add it to the FALSIFICATION LOG in `agent-fleet/tests/replay.rs`, add it to `KNOWN_STATUSES`, add the arm to `RecordedFacts::to_facts` and to the canary's own match, and decide how it should map before continuing to Phase 4.
+
+  Getting *fewer* than four is not a pass either — it means the five minutes did not cover enough. Type `!` in one session and leave a permission prompt open in another so `shell` and `waiting` both appear, or the fresh recording under-covers exactly the way the original sampling did.
 
   If the fresh recording shows behaviour the checked-in fixture does not cover, trim it and replace `agent-fleet/tests/fixtures/replay-2026-07-19.json` with a fixture named for today's date, updating the `include_str!` path.
 
@@ -2758,19 +3017,27 @@ A replay fixture can only prove we behave consistently against what we recorded.
   cd /home/fxxx/projects/agent-fleet && git add -A && git commit -m "Phase 3 complete: agent-fleet watch tracks real sessions end to end
 
 Manual verification against live sessions confirms discovery, transitions,
-time-based escalation and session exit. Falsifications 1-3 observed in the
-wild and logged in tests/replay.rs."
+time-based escalation, cold-start ack seeding and session exit.
+
+FALSIFICATION 1 (busy/idle/busy flapping) observed in the wild and still open;
+its occurrence count over the session is noted in tests/replay.rs. FALSIFICATION
+2 confirmed resolved live: a status:waiting session prints Blocked with its
+waitingFor string as the step, and a status:shell session prints Idle and never
+notifies. FALSIFICATION 3 is not observable any more by construction -- the
+event stream whose draining made Blocked one tick long no longer exists."
   ```
 
 ---
 
 ## Phase 3 exit criteria
 
-- [ ] `cargo test --workspace` passes, including the 11 replay assertions
+- [ ] `cargo test --workspace` passes, including the 13 replay assertions
 - [ ] `cargo clippy --workspace -- -D warnings` is clean
 - [ ] `agent-fleet watch` lists the user's real sessions with correct names, pids and states
+- [ ] Sessions that were already finished at launch settle to `Idle` on the second tick and never fire a `!` — the cold start is doing its job
 - [ ] A real `Busy -> Done` transition prints within ~1s of a session finishing
 - [ ] A `!` escalation line fires ~30s later with no filesystem activity in between
+- [ ] A session dropped to a shell with `!` reads `Idle` and never raises an alert
 - [ ] A session exiting removes its row
 - [ ] `agent-fleet record` produces a fixture whose `raw_status` values are all in `KNOWN_STATUSES`
 - [ ] The FALSIFICATION LOG in `agent-fleet/tests/replay.rs` reflects what was actually observed

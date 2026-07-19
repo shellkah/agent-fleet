@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use `superpowers:subagent-driven-development` (recommended) or `superpowers:executing-plans`. Steps use `- [ ]`. Canonical types in [README.md](README.md).
 
-**Goal:** Ship the complete attention model — six states, seven priority-ordered transition rules, generation-keyed acknowledgment, and the two escalation timers — exhaustively unit-tested with zero I/O, plus the TOML config that feeds it thresholds.
+**Goal:** Ship the complete attention model — six states, eight priority-ordered transition rules, generation-keyed acknowledgment, and the two escalation timers — exhaustively unit-tested with zero I/O, plus the TOML config that feeds it thresholds.
 
 **Architecture:** A Cargo workspace with two members. `fleet-core` is a pure library: no filesystem, no clock, no network — every function that needs the time takes `now: Millis`, which is what makes the whole model testable as a plain timeline. `agent-fleet` is the binary; in this phase it contains only `config.rs`, because Phase 1's `Thresholds` come from the config file.
 
@@ -12,15 +12,15 @@
 
 ## ⚠ Amendment — read before Task 1
 
-This file was drafted against a spec claim that turned out to be false: that Claude Code writes only `busy`/`idle`. It writes **three** values, and the third is exactly the one we care about. See spec §3 "Correction". The amendments below **override** the corresponding text anywhere later in this file.
+This file was drafted against a spec claim that turned out to be false: that Claude Code writes only `busy`/`idle`. It writes **four** values, and the two we missed are exactly the two that matter. See spec §3 "Correction" and §5 rules 3–4. Where this file and [README.md](README.md) disagree, **the README's canonical types win**; the amendments below **override** the corresponding text anywhere later in this file.
 
-**1. `DiskStatus` gains a third variant.**
+**1. `DiskStatus` has four variants.** Read off the status writer's own whitelist — `lGg = ["busy","shell","idle","waiting"]` — rather than sampled from live files, because sampling missed `waiting` once and `shell` twice.
 
 ```rust
 /// Verified against Claude Code's status writer itself, not sampled from output.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum DiskStatus { Busy, Idle, Waiting }
+pub enum DiskStatus { Busy, Shell, Idle, Waiting }
 ```
 
 **2. `Facts` gains `waiting_for`.**
@@ -29,47 +29,40 @@ pub enum DiskStatus { Busy, Idle, Waiting }
 pub waiting_for: Option<String>,   // the reason, when disk_status == Waiting
 ```
 
-Every `Facts { .. }` literal in this file's tests needs `waiting_for: None` added. The compiler names each one; fix them as they appear rather than hunting up front.
+`Facts` is therefore **twelve** fields, exactly as README.md lists them and in that order. The only `Facts { .. }` literal in this whole file is the `testkit::facts()` fixture — written in Task 3, extended in place in Task 4. Every test perturbs a clone of that fixture rather than writing a literal of its own, so there is exactly one place to keep in sync.
 
-**3. The rule list becomes eight rules, not seven.** A new rule 3 is inserted and everything below it shifts down by one:
+**3. The rule list is EIGHT long.** Priority order, first match wins:
 
 | # | Rule | Result |
 |---|---|---|
 | 1 | `!session_file_present` | drop from roster |
 | 2 | `!process_live` | `Failed` |
 | **3** | **`disk_status == Waiting`** | **`Blocked`, step text = `waiting_for`** |
-| 4 | `hook_events` non-empty, chronologically last wins | `Notification → Blocked`, `Stop → Done` |
+| **4** | **`disk_status == Shell`** | **`Idle` — *never* `Done`** |
 | 5 | `disk_status == Busy` and stalled | `Stalled` |
 | 6 | `disk_status == Busy` | `Busy` |
 | 7 | `disk_status == Idle` and acknowledged | `Idle` |
 | 8 | `disk_status == Idle` | `Done` |
 
-New rule 3 outranks the hook rule because the session file describes the session's state *now*, while a hook event describes something that happened at some point since the last tick. When they disagree, the file wins.
+Rule 3 is what makes `Blocked` **stable**: being a pure function of the file rather than of an event, it holds for exactly as long as Claude is actually waiting, and it arrives with a ready-made step string in `waiting_for`.
 
-It also makes `Blocked` **stable**. Reachable only through the hook rule, `Blocked` survives exactly one tick — hook events drain each tick and a blocked session still reads `busy` on disk, so the next tick falls through to `Stalled`. Keyed to `waiting`, it persists for exactly as long as Claude is actually waiting.
+Rule 4 is the one that must never be dropped. `shell` means the user typed `!` and dropped that session to a shell — a deliberate detour, not a finished turn. Without an explicit arm it sails past the busy rules into rule 8 and reports `Done`, so **every `!` raises a false alert thirty seconds later**. It resolves to the calm `Idle` and can never raise attention.
 
-In `classify`, the new arm goes immediately before the hook arm:
+**Hooks are cut entirely** (spec §2 "Why hooks were cut"). This paragraph is the file's only history note about them: `HookEvent`, `HookKind`, `Facts::hook_events`, `HookEventLog` and the rule that consumed them **do not exist** — not in this phase, not in any later one — and `agent-fleet` never writes to `~/.claude` at all. If any of those names appears anywhere below this line, that text is stale and the README wins.
 
-```rust
-// Rule 3: the file says Claude is waiting on the user. This outranks hook
-// events because it describes the session's state now, not an event from
-// some point since the last tick.
-if f.disk_status == DiskStatus::Waiting {
-    return Some(SessionState::Blocked);
-}
-```
+**4. Tasks 6 and 6b fill the two new slots.** Task 5 implements rules 1, 2, 5, 6, 7 and 8 and deliberately leaves the two file-status rules unfilled; Task 6 adds rule 3 and Task 6b adds rule 4. Both are written out in full below — build them as written.
 
-**4. Task 6 is retitled** "`classify()` rule 4 — hooks, resolved by recency". Its content is otherwise unchanged; only the number moves. Where its prose or test names say "rule 3", read "rule 4". Renaming the tests is optional but preferred.
+> **Tasks 6 and 6b are live — build them.** Task 6 was *repurposed*, not cut: it was the event-driven hook rule and is now rule 3 (`Waiting → Blocked`). Task 6b is rule 4 (`Shell → Idle`). Skipping either leaves `Blocked` unreachable and makes every `!` typed in a session raise a false alert thirty seconds later. The only struck-through tasks in this plan live in `phase-3-watch-loop.md` (Task 3) and `phase-5-notify.md` (Tasks 3–6).
 
 **5. Everything downstream of the numbering is unaffected.** The `Idle`/`Done` split, generation-keyed acknowledgment, both escalation rungs, and the cold-start seeding all behave identically.
 
-**6. Add a drift canary.** Any `status` string outside `{busy, idle, waiting}` must map to `Idle` *and* be surfaced, not silently absorbed. Phase 2 owns the parse; Phase 3's replay test owns the assertion. The failure this catches is precisely the one that produced this amendment.
+**6. Add a drift canary.** Any `status` string outside `{busy, shell, idle, waiting}` must map to `Idle` *and* be surfaced, not silently absorbed. Phase 2 owns the parse; Phase 3's replay test owns the assertion. The failure this catches is precisely the one that produced this amendment.
 
 ---
 
 ### Task 1: Cargo workspace and the core primitives
 
-`Millis`, `SessionId`, `DiskStatus` — the vocabulary every later type is written in. `SessionId` must be hashable because Phase 3's `Roster` keys a `HashMap` with it, and `DiskStatus` must deserialize from `"busy"`/`"idle"` because Phase 2's `SessionMeta` parses it straight out of the session file.
+`Millis`, `SessionId`, `DiskStatus` — the vocabulary every later type is written in. `SessionId` must be hashable because Phase 3's `Roster` keys a `HashMap` with it, and `DiskStatus` must deserialize from all four of `"busy"`/`"shell"`/`"idle"`/`"waiting"` because Phase 2's `SessionMeta` parses it straight out of the session file.
 
 **Files:**
 - Create: `Cargo.toml` (workspace root)
@@ -87,7 +80,7 @@ if f.disk_status == DiskStatus::Waiting {
   pub type Millis = u64;
   pub struct SessionId(pub String);
   impl SessionId { pub fn new(id: impl Into<String>) -> Self; pub fn as_str(&self) -> &str; }
-  pub enum DiskStatus { Busy, Idle, Waiting }   // see Amendment above
+  pub enum DiskStatus { Busy, Shell, Idle, Waiting }   // see Amendment above
   ```
 
 - [ ] **Step 1: Create the workspace root manifest**
@@ -135,7 +128,8 @@ if f.disk_status == DiskStatus::Waiting {
   //!
   //! `serde` is the single dependency, and it is here only so the shell can
   //! deserialize straight into these types — Phase 2's `SessionMeta` parses
-  //! `DiskStatus`, and Phase 3's `HookEventLog` parses `SessionId`/`HookEvent`.
+  //! `DiskStatus` and `SessionId` directly out of a session file, which is the
+  //! whole of serde's job here. Nothing in the core ever serializes itself.
 
   pub mod state;
 
@@ -145,7 +139,7 @@ if f.disk_status == DiskStatus::Waiting {
   `fleet-core/src/state.rs`:
 
   ```rust
-  //! The six states, the seven transition rules, and the generation-keyed
+  //! The six states, the eight transition rules, and the generation-keyed
   //! acknowledgment that stops one click from silencing a session forever.
   ```
 
@@ -213,11 +207,25 @@ if f.disk_status == DiskStatus::Waiting {
       }
 
       #[test]
-      fn disk_status_has_exactly_the_two_values_claude_code_writes() {
+      fn disk_status_has_exactly_the_four_values_claude_code_writes() {
+          // The list is the writer's own whitelist, `lGg = ["busy", "shell",
+          // "idle", "waiting"]` (spec §3). Sampling live files gave us two of
+          // them and cost us a rewrite; this test pins all four.
+          let all = [
+              DiskStatus::Busy,
+              DiskStatus::Shell,
+              DiskStatus::Idle,
+              DiskStatus::Waiting,
+          ];
+          for (i, a) in all.iter().enumerate() {
+              for (j, b) in all.iter().enumerate() {
+                  assert_eq!(i == j, a == b, "{a:?} vs {b:?}");
+              }
+          }
+
           let s = DiskStatus::Busy;
           assert_eq!(s, DiskStatus::Busy);
           assert_eq!(s, DiskStatus::Busy, "DiskStatus is Copy, not moved by comparison");
-          assert_ne!(DiskStatus::Busy, DiskStatus::Idle);
       }
 
       #[test]
@@ -264,15 +272,27 @@ if f.disk_status == DiskStatus::Waiting {
       }
   }
 
-  /// The three values Claude Code writes to the session file's `status` field,
-  /// read off its status writer rather than sampled from output (spec §3).
-  /// `Waiting` is the on-disk `Blocked` signal, so hooks are not required to
-  /// detect it. Any *other* string maps to `Idle` and must log a warning --
-  /// silence there is how the two-valued error survived as long as it did.
+  /// The four values Claude Code writes to the session file's `status` field,
+  /// read off its status writer's own whitelist -- `lGg = ["busy", "shell",
+  /// "idle", "waiting"]` -- rather than sampled from output (spec §3). Any
+  /// *other* string maps to `Idle` and must fire the drift canary rather than
+  /// being silently absorbed: silence there is how the two-valued error
+  /// survived as long as it did. Phase 2 owns the parse, Phase 3's replay test
+  /// owns the assertion.
   #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
   #[serde(rename_all = "lowercase")]
   pub enum DiskStatus {
+      /// Working; the transcript should be growing.
       Busy,
+      /// The user dropped this session to a shell -- `!` in the REPL. A
+      /// deliberate detour, not a finished turn, so rule 4 resolves it to
+      /// `Idle` and it must **never** reach `Done` or any other attention
+      /// state. Get this wrong and every `!` raises a false alert thirty
+      /// seconds later, in every session, forever.
+      Shell,
+      /// Nothing in flight. Whether that reads as `Idle` or as `Done` depends
+      /// on the acknowledgment, which is rules 7 and 8's business, not this
+      /// enum's.
       Idle,
       /// Claude is waiting on the user. `Facts::waiting_for` carries the reason.
       /// Rule 3 maps this straight to `Blocked` -- see the Amendment above.
@@ -449,11 +469,11 @@ if f.disk_status == DiskStatus::Waiting {
 
 ---
 
-### Task 3: `HookEvent`, `Facts`, and the shared test fixture
+### Task 3: `Facts` and the shared test fixture
 
 `Facts` is the per-tick snapshot the binary assembles and the core consumes — the entire input surface of the model. The `testkit` module built here is the baseline every later test perturbs by one field; it is `#[cfg(test)]`, so it never ships.
 
-This task also pins a standard-library guarantee that Rule 3 leans on: `Iterator::max_by_key` returns the **last** maximum, which is precisely the tie-break "same millisecond, later arrival wins".
+`waiting_for` lives here rather than in `Tracked` because it is an input, not a memory: rule 3 (Task 6) reads it straight off the tick, and it stays the row's step text for exactly as long as the session file says `waiting`.
 
 **Files:**
 - Modify: `fleet-core/src/state.rs`
@@ -465,9 +485,7 @@ This task also pins a standard-library guarantee that Rule 3 leans on: `Iterator
 - Consumes: `SessionId`, `DiskStatus`, `Millis`.
 - Produces:
   ```rust
-  pub enum HookKind { Notification, Stop }
-  pub struct HookEvent { pub kind: HookKind, pub at: Millis }
-  pub struct Facts { /* 12 fields, exactly as README.md lists them */ }
+  pub struct Facts { /* the fields README.md lists, in that order — waiting_for included */ }
   // #[cfg(test)] only:
   pub(crate) fn testkit::facts() -> Facts;
   ```
@@ -483,33 +501,35 @@ This task also pins a standard-library guarantee that Rule 3 leans on: `Iterator
           assert!(f.session_file_present);
           assert!(f.process_live);
           assert_eq!(f.disk_status, DiskStatus::Busy);
-          assert!(f.hook_events.is_empty());
           assert!(!f.tab_focused);
           assert!(!f.name.is_empty());
           assert!(!f.step.is_empty());
       }
 
       #[test]
-      fn hook_events_carry_their_own_arrival_time() {
-          let evs = [
-              HookEvent { kind: HookKind::Notification, at: 10 },
-              HookEvent { kind: HookKind::Stop, at: 20 },
-          ];
-          let last = evs.iter().max_by_key(|e| e.at).map(|e| e.kind);
-          assert_eq!(last, Some(HookKind::Stop));
+      fn the_baseline_fixture_is_busy_and_is_not_waiting_on_the_user() {
+          // Task 6's rule-3 tests and Task 6b's rule-4 tests are this fixture
+          // with `disk_status` flipped to `Waiting` and to `Shell`. That only
+          // proves anything if the baseline is genuinely a busy, non-waiting
+          // session, so pin both halves of it here.
+          let f = crate::testkit::facts();
+          assert_eq!(f.disk_status, DiskStatus::Busy);
+          assert_eq!(f.waiting_for, None, "a busy session is not waiting on anyone");
       }
 
       #[test]
-      fn max_by_key_breaks_a_timestamp_tie_toward_the_later_arrival() {
-          // Rule 3 leans on this documented std guarantee: `max_by_key` returns
-          // the *last* maximum element. Two hooks stamped the same millisecond
-          // therefore resolve to whichever the watcher read second.
-          let evs = [
-              HookEvent { kind: HookKind::Stop, at: 42 },
-              HookEvent { kind: HookKind::Notification, at: 42 },
-          ];
-          let last = evs.iter().max_by_key(|e| e.at).map(|e| e.kind);
-          assert_eq!(last, Some(HookKind::Notification));
+      fn facts_is_a_snapshot_that_clones_independently() {
+          // Every later test perturbs a clone of the baseline. If `Facts` ever
+          // stopped being `Clone`, or grew a shared handle, those tests would
+          // start leaking state into one another instead of failing loudly.
+          let a = crate::testkit::facts();
+          let mut b = a.clone();
+          b.disk_status = DiskStatus::Waiting;
+          b.waiting_for = Some("Bash command needs approval".to_string());
+
+          assert_eq!(a.disk_status, DiskStatus::Busy, "the baseline is untouched");
+          assert_eq!(a.waiting_for, None);
+          assert_eq!(b.waiting_for.as_deref(), Some("Bash command needs approval"));
       }
   ```
 
@@ -519,34 +539,14 @@ This task also pins a standard-library guarantee that Rule 3 leans on: `Iterator
   cargo test -p fleet-core state::tests::
   ```
 
-  Expected failure: `error[E0433]: failed to resolve: could not find testkit in the crate root`, plus `cannot find struct HookEvent in this scope`.
+  Expected failure: `error[E0433]: failed to resolve: could not find testkit in the crate root`, repeated once per test — the fixture module does not exist yet, and neither does the `Facts` it returns.
 
-- [ ] **Step 3: Implement `HookKind`, `HookEvent` and `Facts`**
+- [ ] **Step 3: Implement `Facts`**
 
-  Insert into `fleet-core/src/state.rs` after the `SessionState` impl:
+  Insert into `fleet-core/src/state.rs` after the `SessionState` impl. The field
+  list and its order are the ones README.md fixes; nothing here is optional:
 
   ```rust
-  /// The two Claude Code hooks `agent-fleet install-hooks` registers.
-  ///
-  /// The variant names are the wire names — Claude Code writes exactly
-  /// `"Notification"` and `"Stop"` as `hook_event_name`, so the derived
-  /// `Deserialize` needs no rename attribute.
-  #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-  pub enum HookKind {
-      /// Claude is waiting on the user — a permission prompt or a question.
-      Notification,
-      /// Claude finished its turn.
-      Stop,
-  }
-
-  /// One line of `~/.local/state/agent-fleet/events.jsonl`, minus its session id.
-  #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-  pub struct HookEvent {
-      pub kind: HookKind,
-      /// When the hook fired, not when we read it. Rule 3 orders by this.
-      pub at: Millis,
-  }
-
   /// The per-tick snapshot the shell assembles and the core consumes. This is
   /// the model's entire input surface — if it is not in here, `derive` cannot
   /// see it.
@@ -558,6 +558,12 @@ This task also pins a standard-library guarantee that Rule 3 leans on: `Iterator
       pub cwd: String,
       pub name: String,
       pub disk_status: DiskStatus,
+      /// Why Claude is waiting, straight from the session file's `waitingFor`.
+      /// Meaningful only when `disk_status == DiskStatus::Waiting`, where rule 3
+      /// (Task 6) uses it as the row's step text. `None` otherwise — including
+      /// for a `waiting` file that omitted the field, because tolerant parsing
+      /// never invents a reason it was not given.
+      pub waiting_for: Option<String>,
       pub status_updated_at: Millis,
       pub session_file_present: bool,
       /// Pid alive **and** `procStart` matching `/proc/<pid>/stat` field 22.
@@ -567,8 +573,6 @@ This task also pins a standard-library guarantee that Rule 3 leans on: `Iterator
       /// Newest mtime across the transcript and the task files.
       pub last_activity_at: Millis,
       pub step: String,
-      /// Hook lines that arrived since the last tick, in the order read.
-      pub hook_events: Vec<HookEvent>,
       pub tab_focused: bool,
   }
   ```
@@ -586,8 +590,10 @@ This task also pins a standard-library guarantee that Rule 3 leans on: `Iterator
 
   use crate::state::{DiskStatus, Facts, SessionId};
 
-  /// A live session, busy, recently active, no hooks pending, tab not focused.
-  /// The unremarkable case.
+  /// A live session, busy, recently active, not waiting on anyone, tab not
+  /// focused. The unremarkable case — and the exact baseline the rule-3 tests
+  /// (Task 6) and rule-4 tests (Task 6b) perturb, so `disk_status: Busy` with
+  /// `waiting_for: None` is load-bearing here rather than incidental.
   pub fn facts() -> Facts {
       Facts {
           pid: 131_419,
@@ -595,12 +601,12 @@ This task also pins a standard-library guarantee that Rule 3 leans on: `Iterator
           cwd: "/home/fxxx/projects/claude-overlay".to_string(),
           name: "claude-overlay-4f".to_string(),
           disk_status: DiskStatus::Busy,
+          waiting_for: None,
           status_updated_at: 1_000,
           session_file_present: true,
           process_live: true,
           last_activity_at: 1_000,
           step: "Exploring project context".to_string(),
-          hook_events: Vec::new(),
           tab_focused: false,
       }
   }
@@ -614,7 +620,7 @@ This task also pins a standard-library guarantee that Rule 3 leans on: `Iterator
   #[cfg(test)]
   pub(crate) mod testkit;
 
-  pub use state::{DiskStatus, Facts, HookEvent, HookKind, Millis, SessionId, SessionState};
+  pub use state::{DiskStatus, Facts, Millis, SessionId, SessionState};
   ```
 
 - [ ] **Step 5: Run it and see it pass**
@@ -629,7 +635,7 @@ This task also pins a standard-library guarantee that Rule 3 leans on: `Iterator
 
   ```bash
   git add fleet-core/src
-  git commit -m "Add HookEvent, Facts and the shared cfg(test) fixture module"
+  git commit -m "Add Facts and the shared cfg(test) fixture module"
   ```
 
 ---
@@ -656,7 +662,8 @@ This is the mechanism that stops one click from silencing a session forever. Ack
   impl Tracked { pub fn acknowledged(&self) -> bool; pub fn show_alert(&self) -> bool; }
   // #[cfg(test)] only:
   pub(crate) fn testkit::th() -> Thresholds;
-  pub(crate) fn testkit::tracked(state: SessionState, gen: u64, entered_at: Millis) -> Tracked;
+  // `generation`, not `gen` — `gen` is a reserved keyword in Rust 2024.
+  pub(crate) fn testkit::tracked(state: SessionState, generation: u64, entered_at: Millis) -> Tracked;
   ```
 
 - [ ] **Step 1: Write the failing acknowledgment test**
@@ -783,7 +790,10 @@ This is the mechanism that stops one click from silencing a session forever. Ack
 
 - [ ] **Step 4: Extend the fixture module**
 
-  Replace `fleet-core/src/testkit.rs` in full:
+  Replace `fleet-core/src/testkit.rs` in full. `facts()` is **unchanged** from
+  Task 3 — reproduced here only so the file is complete; the two new builders
+  are what this step adds. If you find yourself editing `facts()` at all, you
+  have introduced a regression:
 
   ```rust
   //! Fixture builders shared by the core's unit tests. Compiled only under
@@ -794,8 +804,10 @@ This is the mechanism that stops one click from silencing a session forever. Ack
 
   use crate::state::{DiskStatus, Facts, Millis, SessionId, SessionState, Thresholds, Tracked};
 
-  /// A live session, busy, recently active, no hooks pending, tab not focused.
-  /// The unremarkable case.
+  /// A live session, busy, recently active, not waiting on anyone, tab not
+  /// focused. The unremarkable case — and the exact baseline the rule-3 tests
+  /// (Task 6) and rule-4 tests (Task 6b) perturb, so `disk_status: Busy` with
+  /// `waiting_for: None` is load-bearing here rather than incidental.
   pub fn facts() -> Facts {
       Facts {
           pid: 131_419,
@@ -803,12 +815,12 @@ This is the mechanism that stops one click from silencing a session forever. Ack
           cwd: "/home/fxxx/projects/claude-overlay".to_string(),
           name: "claude-overlay-4f".to_string(),
           disk_status: DiskStatus::Busy,
+          waiting_for: None,
           status_updated_at: 1_000,
           session_file_present: true,
           process_live: true,
           last_activity_at: 1_000,
           step: "Exploring project context".to_string(),
-          hook_events: Vec::new(),
           tab_focused: false,
       }
   }
@@ -818,12 +830,17 @@ This is the mechanism that stops one click from silencing a session forever. Ack
       Thresholds::default()
   }
 
-  /// A session sitting in `state` since `entered_at`, at generation `gen`,
-  /// unacknowledged and not yet notified.
-  pub fn tracked(state: SessionState, gen: u64, entered_at: Millis) -> Tracked {
+  /// A session sitting in `state` since `entered_at`, at generation
+  /// `generation`, unacknowledged and not yet notified.
+  ///
+  /// The parameter is `generation` rather than the obvious `gen` because `gen`
+  /// is a **reserved keyword** in Rust 2024 and will not parse as an
+  /// identifier. Every call site passes it positionally, so the name is
+  /// invisible from the tests.
+  pub fn tracked(state: SessionState, generation: u64, entered_at: Millis) -> Tracked {
       Tracked {
           state,
-          attention_gen: gen,
+          attention_gen: generation,
           acked_gen: None,
           entered_at,
           notified_at: None,
@@ -838,9 +855,7 @@ This is the mechanism that stops one click from silencing a session forever. Ack
   Replace the `pub use` line in `fleet-core/src/lib.rs`:
 
   ```rust
-  pub use state::{
-      DiskStatus, Facts, HookEvent, HookKind, Millis, SessionId, SessionState, Thresholds, Tracked,
-  };
+  pub use state::{DiskStatus, Facts, Millis, SessionId, SessionState, Thresholds, Tracked};
   ```
 
 - [ ] **Step 6: Run it and see it pass**
@@ -860,11 +875,11 @@ This is the mechanism that stops one click from silencing a session forever. Ack
 
 ---
 
-### Task 5: `classify()` — transition rules 1, 2, 4, 5, 6, 7
+### Task 5: `classify()` — transition rules 1, 2, 5, 6, 7, 8
 
-The rule table from spec §5, minus the hook rule which Task 6 slots in. Priority order, first match wins: a missing session file outranks a dead process, which outranks everything else.
+The rule table from spec §5, minus the two file-status rules: rule 3 (`Waiting → Blocked`) is Task 6 and rule 4 (`Shell → Idle`) is Task 6b, and both slot into the gap this task leaves between the liveness checks and the stall check. Priority order, first match wins: a missing session file outranks a dead process, which outranks everything else.
 
-Rule 6 needs one clarification the spec's one-line form leaves implicit. "Idle **and acknowledged** → `Idle`" only carries over from a previous `Done` or `Idle`. If the previous tick was `Busy`, the session has done new work since, so this idle is a *fresh* finish and must alert again — otherwise a session answered once goes quiet forever, which is the exact failure the `Idle`/`Done` split exists to prevent.
+Rule 7 needs one clarification the spec's one-line form leaves implicit. "Idle **and acknowledged** → `Idle`" only carries over from a previous `Done` or `Idle`. If the previous tick was `Busy`, the session has done new work since, so this idle is a *fresh* finish and must alert again — otherwise a session answered once goes quiet forever, which is the exact failure the `Idle`/`Done` split exists to prevent.
 
 **Files:**
 - Modify: `fleet-core/src/state.rs`
@@ -895,8 +910,9 @@ Rule 6 needs one clarification the spec's one-line form leaves implicit. "Idle *
       fn rule_1_outranks_every_other_rule() {
           let mut f = facts();
           f.session_file_present = false;
-          f.process_live = false; // rule 2 would say Failed
-          f.hook_events = vec![HookEvent { kind: HookKind::Notification, at: 9_000 }];
+          f.process_live = false;              // rule 2 would say Failed
+          f.disk_status = DiskStatus::Waiting; // rule 3 will say Blocked once Task 6 lands
+          f.waiting_for = Some("Bash command needs approval".to_string());
           let prev = tracked(SessionState::Blocked, 1, 0);
           assert_eq!(classify(Some(&prev), &f, &th(), 10_000), None);
       }
@@ -930,7 +946,7 @@ Rule 6 needs one clarification the spec's one-line form leaves implicit. "Idle *
 
   Expected failure: `error[E0425]: cannot find function classify in this scope`.
 
-- [ ] **Step 3: Implement `classify` with rules 1, 2, 5 and 7**
+- [ ] **Step 3: Implement `classify` with rules 1, 2, 5, 6, 7 and 8**
 
   Insert into `fleet-core/src/state.rs` after the `Tracked` impl:
 
@@ -938,7 +954,8 @@ Rule 6 needs one clarification the spec's one-line form leaves implicit. "Idle *
   /// The transition rules from the design's §5, in priority order — first match
   /// wins. `None` is rule 1: drop the session from the roster entirely.
   ///
-  /// The gap where rule 3 belongs is filled in Task 6.
+  /// The gap between rule 2 and rule 5 is where rules 3 and 4 belong; Task 6
+  /// fills in `Waiting -> Blocked` and Task 6b fills in `Shell -> Idle`.
   fn classify(
       prev: Option<&Tracked>,
       facts: &Facts,
@@ -955,19 +972,19 @@ Rule 6 needs one clarification the spec's one-line form leaves implicit. "Idle *
           return Some(SessionState::Failed);
       }
 
-      // 4. busy, but silent past the stall threshold
+      // 5. busy, but silent past the stall threshold
       if facts.disk_status == DiskStatus::Busy
           && now.saturating_sub(facts.last_activity_at) > th.stall_after
       {
           return Some(SessionState::Stalled);
       }
 
-      // 5. busy
+      // 6. busy
       if facts.disk_status == DiskStatus::Busy {
           return Some(SessionState::Busy);
       }
 
-      // 6. idle, and the user has already seen this session finish.
+      // 7. idle, and the user has already seen this session finish.
       //    Only `Done`/`Idle` carry an ack forward: a `Busy` tick in between
       //    means new work happened, so the next idle is a fresh finish that has
       //    to alert again.
@@ -978,7 +995,7 @@ Rule 6 needs one clarification the spec's one-line form leaves implicit. "Idle *
           return Some(SessionState::Idle);
       }
 
-      // 7. idle, unacknowledged
+      // 8. idle, unacknowledged
       Some(SessionState::Done)
   }
   ```
@@ -995,16 +1012,16 @@ Rule 6 needs one clarification the spec's one-line form leaves implicit. "Idle *
 
   ```bash
   git add fleet-core/src
-  git commit -m "Add classify() with transition rules 1, 2, 5 and 7"
+  git commit -m "Add classify() with transition rules 1, 2, 5, 6, 7 and 8"
   ```
 
-- [ ] **Step 6: Write the failing tests for the stall threshold, rule 4**
+- [ ] **Step 6: Write the failing tests for the stall threshold, rule 5**
 
   Add to `mod tests` in `fleet-core/src/state.rs`:
 
   ```rust
       #[test]
-      fn rule_4_busy_and_silent_past_the_threshold_is_stalled() {
+      fn rule_5_busy_and_silent_past_the_threshold_is_stalled() {
           let mut f = facts();
           f.disk_status = DiskStatus::Busy;
           f.last_activity_at = 0;
@@ -1012,7 +1029,7 @@ Rule 6 needs one clarification the spec's one-line form leaves implicit. "Idle *
       }
 
       #[test]
-      fn rule_4_is_strictly_greater_than_so_the_boundary_itself_is_still_busy() {
+      fn rule_5_is_strictly_greater_than_so_the_boundary_itself_is_still_busy() {
           let mut f = facts();
           f.last_activity_at = 0;
           assert_eq!(classify(None, &f, &th(), 180_000), Some(SessionState::Busy));
@@ -1020,7 +1037,7 @@ Rule 6 needs one clarification the spec's one-line form leaves implicit. "Idle *
       }
 
       #[test]
-      fn rule_4_respects_a_configured_threshold_rather_than_a_hardcoded_one() {
+      fn rule_5_respects_a_configured_threshold_rather_than_a_hardcoded_one() {
           let mut f = facts();
           f.last_activity_at = 0;
           let quick = Thresholds { stall_after: 5_000, ..Thresholds::default() };
@@ -1029,7 +1046,7 @@ Rule 6 needs one clarification the spec's one-line form leaves implicit. "Idle *
       }
 
       #[test]
-      fn rule_4_never_manufactures_a_stall_when_our_clock_runs_behind() {
+      fn rule_5_never_manufactures_a_stall_when_our_clock_runs_behind() {
           // Wall-clock skew between us and whoever wrote the transcript must not
           // turn into a phantom alert, so the subtraction saturates.
           let mut f = facts();
@@ -1038,7 +1055,7 @@ Rule 6 needs one clarification the spec's one-line form leaves implicit. "Idle *
       }
 
       #[test]
-      fn rule_4_only_applies_to_busy_sessions() {
+      fn rule_5_only_applies_to_busy_sessions() {
           let mut f = facts();
           f.disk_status = DiskStatus::Idle;
           f.last_activity_at = 0;
@@ -1052,7 +1069,7 @@ Rule 6 needs one clarification the spec's one-line form leaves implicit. "Idle *
       }
 
       #[test]
-      fn rule_5_busy_with_recent_activity_is_just_busy() {
+      fn rule_6_busy_with_recent_activity_is_just_busy() {
           let mut f = facts();
           f.last_activity_at = 9_000;
           assert_eq!(classify(None, &f, &th(), 10_000), Some(SessionState::Busy));
@@ -1061,21 +1078,21 @@ Rule 6 needs one clarification the spec's one-line form leaves implicit. "Idle *
 
 - [ ] **Step 7: Run it and see it pass**
 
-  These exercise the rule-4 branch written in Step 3, so they should pass on the first run — the point is to pin the boundary, the saturating subtraction, and the configurability, each of which is a plausible one-character regression.
+  These exercise the rule-5 branch written in Step 3, so they should pass on the first run — the point is to pin the boundary, the saturating subtraction, and the configurability, each of which is a plausible one-character regression.
 
   ```bash
   cargo test -p fleet-core state::tests::rule_
   ```
 
-  Expect `test result: ok. 10 passed; 0 failed`. If `rule_4_is_strictly_greater_than...` fails with `Stalled` where `Busy` was expected, the comparison was written `>=` instead of `>`.
+  Expect `test result: ok. 10 passed; 0 failed`. If `rule_5_is_strictly_greater_than...` fails with `Stalled` where `Busy` was expected, the comparison was written `>=` instead of `>`.
 
-- [ ] **Step 8: Write the failing tests for the Idle/Done split, rules 6 and 7**
+- [ ] **Step 8: Write the failing tests for the Idle/Done split, rules 7 and 8**
 
   Add to `mod tests` in `fleet-core/src/state.rs`:
 
   ```rust
       #[test]
-      fn rule_6_idle_after_an_acknowledged_finish_is_idle() {
+      fn rule_7_idle_after_an_acknowledged_finish_is_idle() {
           let mut f = facts();
           f.disk_status = DiskStatus::Idle;
           let mut prev = tracked(SessionState::Done, 1, 5_000);
@@ -1084,7 +1101,7 @@ Rule 6 needs one clarification the spec's one-line form leaves implicit. "Idle *
       }
 
       #[test]
-      fn rule_6_keeps_a_settled_session_idle_tick_after_tick() {
+      fn rule_7_keeps_a_settled_session_idle_tick_after_tick() {
           let mut f = facts();
           f.disk_status = DiskStatus::Idle;
           let mut prev = tracked(SessionState::Idle, 1, 5_000);
@@ -1093,7 +1110,7 @@ Rule 6 needs one clarification the spec's one-line form leaves implicit. "Idle *
       }
 
       #[test]
-      fn rule_7_idle_without_an_ack_is_done() {
+      fn rule_8_idle_without_an_ack_is_done() {
           let mut f = facts();
           f.disk_status = DiskStatus::Idle;
           let prev = tracked(SessionState::Done, 1, 5_000); // acked_gen is None
@@ -1101,7 +1118,7 @@ Rule 6 needs one clarification the spec's one-line form leaves implicit. "Idle *
       }
 
       #[test]
-      fn rule_7_a_stale_ack_does_not_count() {
+      fn rule_8_a_stale_ack_does_not_count() {
           let mut f = facts();
           f.disk_status = DiskStatus::Idle;
           let mut prev = tracked(SessionState::Done, 4, 5_000);
@@ -1110,7 +1127,7 @@ Rule 6 needs one clarification the spec's one-line form leaves implicit. "Idle *
       }
 
       #[test]
-      fn rule_7_a_finished_turn_is_done_even_when_the_previous_alert_was_acked() {
+      fn rule_8_a_finished_turn_is_done_even_when_the_previous_alert_was_acked() {
           // The session was acked, then went Busy, and has now finished again.
           // Carrying the old ack across the Busy tick would silence every
           // subsequent turn for the rest of the session's life.
@@ -1122,7 +1139,7 @@ Rule 6 needs one clarification the spec's one-line form leaves implicit. "Idle *
       }
 
       #[test]
-      fn rule_7_an_answered_prompt_that_settles_straight_to_idle_is_done() {
+      fn rule_8_an_answered_prompt_that_settles_straight_to_idle_is_done() {
           // Blocked -> idle-on-disk with no Busy tick in between: the turn
           // completed inside one tick, and a completed turn wants you.
           let mut f = facts();
@@ -1133,10 +1150,10 @@ Rule 6 needs one clarification the spec's one-line form leaves implicit. "Idle *
       }
 
       #[test]
-      fn rule_7_a_session_first_seen_already_idle_is_done() {
+      fn rule_8_a_session_first_seen_already_idle_is_done() {
           // Deliberate, and worth knowing about: with no history we cannot tell a
           // session that finished two seconds ago from one that finished
-          // yesterday, and rule 6 requires an acknowledgment we do not have. If
+          // yesterday, and rule 7 requires an acknowledgment we do not have. If
           // the cold-start amber wall proves annoying, the fix belongs in Phase
           // 3's Roster as a first-tick ack sweep, not in this rule.
           let mut f = facts();
@@ -1151,7 +1168,7 @@ Rule 6 needs one clarification the spec's one-line form leaves implicit. "Idle *
   cargo test -p fleet-core state::tests::rule_
   ```
 
-  Expect `test result: ok. 17 passed; 0 failed`. A failure in `rule_7_a_finished_turn_is_done_...` means the `matches!(p.state, Done | Idle)` guard was dropped from rule 6.
+  Expect `test result: ok. 17 passed; 0 failed`. A failure in `rule_8_a_finished_turn_is_done_...` means the `matches!(p.state, Done | Idle)` guard was dropped from rule 7.
 
 - [ ] **Step 10: Commit**
 
@@ -1162,204 +1179,256 @@ Rule 6 needs one clarification the spec's one-line form leaves implicit. "Idle *
 
 ---
 
-### Task 6: `classify()` rule 3 — hooks, resolved by recency
+### Task 6: `classify()` rule 3 — `Waiting → Blocked`
 
-The subtle one. Several hooks can land inside a single tick, and the **chronologically last** one decides — never the most alarming. A `Notification` followed by a `Stop` is ordinary: the user answered a prompt quickly. Resolving by event type instead would leave that session showing `Blocked` after it had already finished, which is precisely the wrong answer forever.
-
-Ordering is by `HookEvent::at`, not by position in the vector, because the watcher can hand us a batch assembled from more than one read. Ties go to the later arrival.
+> **Repurposed, not cut.** This task originally added the event-driven rule that the cut hook layer fed (spec §2), but the *slot* is still needed: Task 5 implements rules 1, 2, 5, 6, 7, 8 and leaves rule 3 — the highest-priority rule below liveness — unfilled. That gap is now `Waiting → Blocked`, and it is a strictly better rule than the one it replaces: being a pure function of the file, `Blocked` becomes **stable** instead of surviving a single tick.
 
 **Files:**
-- Modify: `fleet-core/src/state.rs`
-- Modify: `fleet-core/src/testkit.rs`
-- Test: `fleet-core/src/state.rs` (`mod tests`, inline)
+- Modify: `fleet-core/src/state.rs` (one new arm in `classify`)
+- Test: `fleet-core/src/state.rs` (inline `mod tests`)
 
 **Interfaces:**
-- Consumes: `HookEvent`, `HookKind`, `Facts`.
+- Consumes: `DiskStatus::Waiting`, `Facts`, `SessionState`, `classify` (Tasks 1–3, 5), and the `use crate::testkit::{facts, th, tracked};` that Task 5 Step 1 added to `mod tests`.
 - Produces: rule 3 inside the existing `classify` signature; no new public surface.
-  ```rust
-  // #[cfg(test)] only:
-  pub(crate) fn testkit::hook(kind: HookKind, at: Millis) -> HookEvent;
-  ```
 
-- [ ] **Step 1: Add the hook fixture helper**
+- [ ] **Step 1: Write the failing tests**
 
-  Append to `fleet-core/src/testkit.rs`, and extend its `use` line to
-  `use crate::state::{DiskStatus, Facts, HookEvent, HookKind, Millis, SessionId, SessionState, Thresholds, Tracked};`:
+Add to `mod tests` in `fleet-core/src/state.rs`:
 
-  ```rust
-  /// A hook event, stamped at `at`.
-  pub fn hook(kind: HookKind, at: Millis) -> HookEvent {
-      HookEvent { kind, at }
-  }
-  ```
+```rust
+    /// Rule 3: the file says Claude is waiting on the user.
+    #[test]
+    fn rule_3_waiting_is_blocked() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Waiting;
+        f.waiting_for = Some("Bash command needs approval".to_string());
+        assert_eq!(classify(None, &f, &th(), 1_000), Some(SessionState::Blocked));
+    }
 
-- [ ] **Step 2: Write the failing rule 3 tests**
+    /// Rule 3 outranks the stall rule. A session parked on a permission prompt
+    /// for ten minutes is Blocked -- it is waiting on YOU, not hung.
+    #[test]
+    fn rule_3_outranks_the_stall_rule() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Waiting;
+        f.last_activity_at = 0;
+        let now = 10 * 60 * 1_000; // well past stall_after
+        assert_eq!(classify(None, &f, &th(), now), Some(SessionState::Blocked));
+    }
 
-  Add to `mod tests` in `fleet-core/src/state.rs`, and extend the testkit import to
-  `use crate::testkit::{facts, hook, th, tracked};`:
+    /// Blocked is STABLE. This is the entire reason rule 3 is keyed to the file
+    /// rather than to an event: consecutive ticks must both report Blocked. The
+    /// event-driven version failed exactly here -- events drain each tick while
+    /// the session still reads `busy` on disk, so tick two fell through to
+    /// Stalled and the row flapped between red and amber.
+    #[test]
+    fn rule_3_blocked_persists_across_ticks() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Waiting;
+        f.last_activity_at = 0;
+        let first = classify(None, &f, &th(), 1_000);
+        let second = classify(None, &f, &th(), 5 * 60 * 1_000);
+        assert_eq!(first, Some(SessionState::Blocked));
+        assert_eq!(second, Some(SessionState::Blocked), "must not decay into Stalled");
+    }
 
-  ```rust
-      #[test]
-      fn rule_3_a_notification_means_blocked() {
-          let mut f = facts();
-          f.hook_events = vec![hook(HookKind::Notification, 2_000)];
-          assert_eq!(classify(None, &f, &th(), 3_000), Some(SessionState::Blocked));
-      }
+    /// Liveness still wins: a dead process is Failed even if the last status it
+    /// managed to write was `waiting`.
+    #[test]
+    fn rules_1_and_2_still_outrank_rule_3() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Waiting;
+        f.process_live = false;
+        assert_eq!(classify(None, &f, &th(), 1_000), Some(SessionState::Failed));
 
-      #[test]
-      fn rule_3_a_stop_means_done() {
-          let mut f = facts();
-          f.hook_events = vec![hook(HookKind::Stop, 2_000)];
-          assert_eq!(classify(None, &f, &th(), 3_000), Some(SessionState::Done));
-      }
+        f.process_live = true;
+        f.session_file_present = false;
+        assert_eq!(classify(None, &f, &th(), 1_000), None);
+    }
+```
 
-      #[test]
-      fn rule_3_the_chronologically_last_event_wins_not_the_most_alarming() {
-          // A prompt answered quickly inside one tick is ordinary. Resolving by
-          // event type would leave this session showing Blocked after it had
-          // already finished.
-          let mut f = facts();
-          f.hook_events = vec![hook(HookKind::Notification, 1_000), hook(HookKind::Stop, 2_000)];
-          assert_eq!(
-              classify(None, &f, &th(), 3_000),
-              Some(SessionState::Done),
-              "Notification then Stop in one tick is Done, not Blocked"
-          );
-      }
+- [ ] **Step 2: Run them and watch them fail**
 
-      #[test]
-      fn rule_3_a_stop_followed_by_a_notification_is_blocked() {
-          let mut f = facts();
-          f.hook_events = vec![hook(HookKind::Stop, 1_000), hook(HookKind::Notification, 2_000)];
-          assert_eq!(classify(None, &f, &th(), 3_000), Some(SessionState::Blocked));
-      }
+Run: `cargo test -p fleet-core state::tests::rule_3`
+Expected: FAIL, three tests, `rule_3_waiting_is_blocked` reporting `assertion `left == right` failed` with `left: Some(Done)` and `right: Some(Blocked)`. `classify` has no `Waiting` arm yet, so `Waiting` matches neither busy rule, reaches rule 7 with no `prev` to carry an ack, and lands on rule 8. Reporting a permission prompt as a *finished turn* is exactly the failure this rule exists to remove.
 
-      #[test]
-      fn rule_3_resolves_by_timestamp_not_by_position_in_the_vector() {
-          // The watcher may assemble one tick's batch from more than one read.
-          let mut f = facts();
-          f.hook_events = vec![hook(HookKind::Stop, 5_000), hook(HookKind::Notification, 1_000)];
-          assert_eq!(classify(None, &f, &th(), 6_000), Some(SessionState::Done));
-      }
+- [ ] **Step 3: Add the rule**
 
-      #[test]
-      fn rule_3_breaks_a_timestamp_tie_toward_the_later_arrival() {
-          let mut f = facts();
-          f.hook_events = vec![hook(HookKind::Stop, 7_000), hook(HookKind::Notification, 7_000)];
-          assert_eq!(classify(None, &f, &th(), 8_000), Some(SessionState::Blocked));
+In `classify`, immediately after the rule-2 liveness check and **before** the stall check. Note the parameter is named `facts`, matching Task 5's signature:
 
-          f.hook_events = vec![hook(HookKind::Notification, 7_000), hook(HookKind::Stop, 7_000)];
-          assert_eq!(classify(None, &f, &th(), 8_000), Some(SessionState::Done));
-      }
+```rust
+    // Rule 3: the session file says Claude is waiting on the user. This sits
+    // directly below liveness because it is the most specific thing the file can
+    // tell us, and it must outrank the stall rule -- a session parked on a
+    // permission prompt is Blocked, not hung.
+    //
+    // Keying this to the file rather than to an event is what makes Blocked
+    // stable: it holds for exactly as long as Claude is actually waiting.
+    if facts.disk_status == DiskStatus::Waiting {
+        return Some(SessionState::Blocked);
+    }
+```
 
-      #[test]
-      fn rule_3_survives_a_long_burst() {
-          let mut f = facts();
-          f.hook_events = vec![
-              hook(HookKind::Notification, 1_000),
-              hook(HookKind::Stop, 2_000),
-              hook(HookKind::Notification, 3_000),
-              hook(HookKind::Stop, 4_000),
-              hook(HookKind::Notification, 5_000),
-              hook(HookKind::Stop, 6_000),
-          ];
-          assert_eq!(classify(None, &f, &th(), 7_000), Some(SessionState::Done));
-      }
+- [ ] **Step 4: Run them and watch them pass**
 
-      #[test]
-      fn rule_3_outranks_the_disk_status() {
-          // Disk still says busy because Claude has not flushed the status yet;
-          // the Stop hook is the more precise signal and wins.
-          let mut f = facts();
-          f.disk_status = DiskStatus::Busy;
-          f.hook_events = vec![hook(HookKind::Stop, 2_000)];
-          assert_eq!(classify(None, &f, &th(), 3_000), Some(SessionState::Done));
-      }
+Run: `cargo test -p fleet-core state::`
+Expected: PASS, `test result: ok. 35 passed; 0 failed`. The four new tests green, and every Task 5 test still green — rule 3 only intercepts `Waiting`, which no earlier test constructs.
 
-      #[test]
-      fn rule_3_outranks_the_stall_threshold() {
-          // This is the whole point of installing hooks: a permission prompt is
-          // otherwise indistinguishable from a slow tool call.
-          let mut f = facts();
-          f.disk_status = DiskStatus::Busy;
-          f.last_activity_at = 0;
-          f.hook_events = vec![hook(HookKind::Notification, 1_000)];
-          assert_eq!(
-              classify(None, &f, &th(), 900_000),
-              Some(SessionState::Blocked),
-              "Blocked is the honest answer, Stalled is the guess"
-          );
-      }
+- [ ] **Step 5: Commit**
 
-      #[test]
-      fn rule_3_outranks_rule_6_so_a_new_turn_reopens_an_acknowledged_session() {
-          let mut f = facts();
-          f.disk_status = DiskStatus::Idle;
-          f.hook_events = vec![hook(HookKind::Stop, 9_000)];
-          let mut prev = tracked(SessionState::Idle, 1, 0);
-          prev.acked_gen = Some(1);
-          assert_eq!(classify(Some(&prev), &f, &th(), 10_000), Some(SessionState::Done));
-      }
+```bash
+git add fleet-core/src/state.rs
+git commit -m "feat(core): rule 3 -- a waiting session is Blocked, and stays Blocked"
+```
 
-      #[test]
-      fn rule_3_yields_to_rules_1_and_2() {
-          let mut f = facts();
-          f.hook_events = vec![hook(HookKind::Stop, 9_000)];
+---
 
-          f.process_live = false;
-          assert_eq!(classify(None, &f, &th(), 10_000), Some(SessionState::Failed));
+### Task 6b: `classify()` rule 4 — `Shell → Idle`
 
-          f.session_file_present = false;
-          assert_eq!(classify(None, &f, &th(), 10_000), None);
-      }
+> **The bug this closes.** `shell` is what Claude Code writes when the user types `!` and drops that session to a shell. Without an arm of its own it matches neither busy rule, falls all the way to rule 8, and reports `Done` — so agent-fleet raises a desktop notification thirty seconds after *every* `!`, in every session, forever. Rule 4 resolves `Shell` to the calm `Idle` instead, and it sits above the stall rule so a shell left open for an hour is never mistaken for a hung agent.
 
-      #[test]
-      fn an_empty_hook_batch_falls_through_to_the_disk_status() {
-          let mut f = facts();
-          f.hook_events = Vec::new();
-          assert_eq!(classify(None, &f, &th(), 2_000), Some(SessionState::Busy));
-      }
-  ```
+Rules 3 and 4 can never both match — `disk_status` holds one value — so their order relative to each other is free. Both are written above the stall check for the same reason: each describes what the session is doing *now*, which is strictly more trustworthy than an inference drawn from elapsed silence.
 
-- [ ] **Step 3: Run it and see it fail**
+Numbered `6b` deliberately: Tasks 7, 8 and 9 are referred to by number from Phase 2 and Phase 3, and renumbering them to make room would break those references.
 
-  ```bash
-  cargo test -p fleet-core state::tests::rule_3
-  ```
+**Files:**
+- Modify: `fleet-core/src/state.rs` (one new arm in `classify`)
+- Test: `fleet-core/src/state.rs` (inline `mod tests`)
 
-  Expected failure: ten of the eleven `rule_3_*` tests fail with `assertion left == right failed; left: Some(Busy); right: Some(Done)` (or `Some(Blocked)`) — `classify` currently ignores `hook_events` entirely.
+**Interfaces:**
+- Consumes: `DiskStatus::Shell`, `Facts`, `SessionState`, `classify` (Tasks 1–3, 5, 6), and the `use crate::testkit::{facts, th, tracked};` that Task 5 Step 1 added to `mod tests`.
+- Produces: rule 4 inside the existing `classify` signature; no new public surface.
 
-- [ ] **Step 4: Implement rule 3**
+- [ ] **Step 1: Write the failing tests**
 
-  Insert into `classify` in `fleet-core/src/state.rs`, between the rule 2 block and the rule 4 block:
+Add to `mod tests` in `fleet-core/src/state.rs`:
 
-  ```rust
-      // 3. hooks are the precise signal and outrank the disk status. The
-      //    chronologically *last* event decides — never the most alarming one.
-      //    `max_by_key` returns the last maximum, which gives the tie-break we
-      //    want for nothing: same millisecond, later arrival wins.
-      if let Some(last) = facts.hook_events.iter().max_by_key(|e| e.at) {
-          return Some(match last.kind {
-              HookKind::Notification => SessionState::Blocked,
-              HookKind::Stop => SessionState::Done,
-          });
-      }
-  ```
+```rust
+    /// Rule 4: `shell` means the user dropped this session to a shell. A
+    /// detour, not a finished turn, so it resolves to the calm `Idle`.
+    #[test]
+    fn rule_4_shell_is_idle() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Shell;
+        assert_eq!(classify(None, &f, &th(), 10_000), Some(SessionState::Idle));
+    }
 
-- [ ] **Step 5: Run it and see it pass**
+    /// The false-alert-on-every-`!` bug, pinned. Busy -> Shell is the exact
+    /// sequence typing `!` produces. Without rule 4 it reaches rule 7, whose
+    /// ack carry-over does not apply because the previous state was `Busy`,
+    /// and lands on rule 8 as `Done` -- which escalates into a desktop
+    /// notification thirty seconds later. `Shell` must never produce `Done`,
+    /// and more generally must never produce any state that wants attention.
+    #[test]
+    fn rule_4_shell_never_raises_done() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Shell;
+        let prev = tracked(SessionState::Busy, 0, 1_000);
+        let got = classify(Some(&prev), &f, &th(), 10_000);
 
-  ```bash
-  cargo test -p fleet-core state::tests::
-  ```
+        assert_eq!(got, Some(SessionState::Idle));
+        assert_ne!(got, Some(SessionState::Done), "typing `!` is not a finished turn");
+        assert!(
+            !got.expect("a live session stays on the roster").needs_attention(),
+            "shell must never raise attention"
+        );
+    }
 
-  Expect `test result: ok. 43 passed; 0 failed`. Every earlier rule test must still pass — if `rule_2_outranks_...` broke, rule 3 was inserted above rule 2 rather than below it.
+    /// Rule 4 sits ABOVE the stall rule, and that ordering is load-bearing: a
+    /// shell the user left open for an hour is a decision, not a hang. Written
+    /// as an ordering test because the stall rule's `disk_status == Busy` guard
+    /// is one plausible edit away from `!= Idle`, which would start reporting
+    /// `Stalled` here the moment rule 4 slipped below it.
+    #[test]
+    fn rule_4_outranks_the_stall_rule() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Shell;
+        f.last_activity_at = 0;
+        let prev = tracked(SessionState::Busy, 0, 0);
+        let got = classify(Some(&prev), &f, &th(), 60 * 60 * 1_000);
 
-- [ ] **Step 6: Commit**
+        assert_eq!(got, Some(SessionState::Idle));
+        assert_ne!(got, Some(SessionState::Stalled), "an hour in a shell is not a stall");
+    }
 
-  ```bash
-  git add fleet-core/src
-  git commit -m "Add transition rule 3: hook events resolved by recency"
-  ```
+    /// Whatever the session was doing before, `shell` resolves to the same calm
+    /// state. `Idle` is the only thing rule 4 can ever produce, which is what
+    /// makes leaving a shell open indefinitely a safe thing to do.
+    #[test]
+    fn rule_4_shell_is_idle_from_every_previous_state() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Shell;
+        for prev_state in [
+            SessionState::Busy,
+            SessionState::Idle,
+            SessionState::Done,
+            SessionState::Blocked,
+            SessionState::Stalled,
+            SessionState::Failed,
+        ] {
+            let prev = tracked(prev_state, 1, 0);
+            assert_eq!(
+                classify(Some(&prev), &f, &th(), 10_000),
+                Some(SessionState::Idle),
+                "{} -> shell must be Idle",
+                prev_state.label()
+            );
+        }
+        assert_eq!(
+            classify(None, &f, &th(), 10_000),
+            Some(SessionState::Idle),
+            "and on first sight too"
+        );
+    }
+
+    /// Liveness still wins: a session whose last written status was `shell` and
+    /// whose process has since died is Failed, not quietly Idle.
+    #[test]
+    fn rules_1_and_2_still_outrank_rule_4() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Shell;
+        f.process_live = false;
+        assert_eq!(classify(None, &f, &th(), 10_000), Some(SessionState::Failed));
+
+        f.process_live = true;
+        f.session_file_present = false;
+        assert_eq!(classify(None, &f, &th(), 10_000), None);
+    }
+```
+
+- [ ] **Step 2: Run them and watch them fail**
+
+Run: `cargo test -p fleet-core state::tests::rule_4`
+Expected: FAIL, four tests. `rule_4_shell_is_idle` reports `assertion `left == right` failed` with `left: Some(Done)` and `right: Some(Idle)` — which *is* the bug, reproduced: with no `Shell` arm, `classify` falls past both busy rules and rule 7 and calls a shell detour a finished turn. (`rules_1_and_2_still_outrank_rule_4` passes already and is outside this filter; it guards the ordering rather than the rule.)
+
+- [ ] **Step 3: Add the rule**
+
+In `classify`, immediately after the rule-3 `Waiting` arm and **before** the stall check. The parameter is named `facts`, matching Task 5's signature:
+
+```rust
+    // Rule 4: the user dropped this session to a shell (`!` in the REPL). That
+    // is a deliberate detour, not a finished turn, so it resolves to the calm
+    // `Idle` and must NEVER fall through to `Done` -- otherwise every `!`
+    // raises a false alert thirty seconds later, in every session.
+    //
+    // It sits above the stall rule for the same reason rule 3 does: a shell the
+    // user left open is a decision, not a hang, however long it has been quiet.
+    if facts.disk_status == DiskStatus::Shell {
+        return Some(SessionState::Idle);
+    }
+```
+
+- [ ] **Step 4: Run them and watch them pass**
+
+Run: `cargo test -p fleet-core state::`
+Expected: PASS, `test result: ok. 40 passed; 0 failed`. Rule 4 only intercepts `Shell`, which nothing before this task constructs, so every earlier test stays green.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add fleet-core/src/state.rs
+git commit -m "fix(core): rule 4 -- a shell session is Idle, never Done"
+```
 
 ---
 
@@ -1526,17 +1595,14 @@ Rule 2 is what stops a `Done → Blocked` transition from inheriting the `Done`'
   Replace the `pub use` line in `fleet-core/src/lib.rs`:
 
   ```rust
-  pub use state::{
-      derive, DiskStatus, Facts, HookEvent, HookKind, Millis, SessionId, SessionState, Thresholds,
-      Tracked,
-  };
+  pub use state::{derive, DiskStatus, Facts, Millis, SessionId, SessionState, Thresholds, Tracked};
   ```
 
   ```bash
   cargo test -p fleet-core state::tests::
   ```
 
-  Expect `test result: ok. 47 passed; 0 failed`.
+  Expect `test result: ok. 44 passed; 0 failed`.
 
 - [ ] **Step 5: Commit**
 
@@ -1554,7 +1620,8 @@ Rule 2 is what stops a `Done → Blocked` transition from inheriting the `Done`'
       fn entering_attention_from_calm_increments_the_generation() {
           let prev = tracked(SessionState::Busy, 0, 1_000);
           let mut f = facts();
-          f.hook_events = vec![hook(HookKind::Notification, 4_000)];
+          f.disk_status = DiskStatus::Waiting;
+          f.waiting_for = Some("Bash command needs approval".to_string());
           let t = derive(Some(&prev), &f, &th(), 5_000).unwrap();
           assert_eq!(t.state, SessionState::Blocked);
           assert_eq!(t.attention_gen, 1);
@@ -1567,7 +1634,8 @@ Rule 2 is what stops a `Done → Blocked` transition from inheriting the `Done`'
           let mut prev = tracked(SessionState::Blocked, 1, 1_000);
           prev.notified_at = Some(31_000);
           let mut f = facts();
-          f.hook_events = vec![hook(HookKind::Notification, 40_000)];
+          f.disk_status = DiskStatus::Waiting;
+          f.waiting_for = Some("Bash command needs approval".to_string());
           let t = derive(Some(&prev), &f, &th(), 41_000).unwrap();
           assert_eq!(t.attention_gen, 1, "the same prompt is the same episode");
           assert_eq!(t.entered_at, 1_000, "the escalation clock must not restart");
@@ -1586,7 +1654,8 @@ Rule 2 is what stops a `Done → Blocked` transition from inheriting the `Done`'
           assert!(prev.acknowledged(), "precondition: the Done was acknowledged");
 
           let mut f = facts();
-          f.hook_events = vec![hook(HookKind::Notification, 60_000)];
+          f.disk_status = DiskStatus::Waiting;
+          f.waiting_for = Some("Bash command needs approval".to_string());
           let t = derive(Some(&prev), &f, &th(), 61_000).unwrap();
 
           assert_eq!(t.state, SessionState::Blocked);
@@ -1606,7 +1675,8 @@ Rule 2 is what stops a `Done → Blocked` transition from inheriting the `Done`'
 
           // Done -> Blocked
           let mut f = facts();
-          f.hook_events = vec![hook(HookKind::Notification, 2_000)];
+          f.disk_status = DiskStatus::Waiting;
+          f.waiting_for = Some("Bash command needs approval".to_string());
           let t = derive(Some(&t), &f, &th(), 2_100).unwrap();
           assert_eq!((t.state, t.attention_gen), (SessionState::Blocked, 2));
           assert!(!t.acknowledged());
@@ -1653,7 +1723,7 @@ Rule 2 is what stops a `Done → Blocked` transition from inheriting the `Done`'
           assert!(busy.acknowledged());
 
           let mut f = facts();
-          f.hook_events = vec![hook(HookKind::Stop, 8_000)];
+          f.disk_status = DiskStatus::Idle;
           let done = derive(Some(&busy), &f, &th(), 9_000).unwrap();
           assert_eq!(done.state, SessionState::Done);
           assert_eq!(done.attention_gen, 2);
@@ -1665,7 +1735,8 @@ Rule 2 is what stops a `Done → Blocked` transition from inheriting the `Done`'
       fn a_focused_tab_acknowledges_an_episode_that_opens_this_very_tick() {
           let prev = tracked(SessionState::Busy, 0, 1_000);
           let mut f = facts();
-          f.hook_events = vec![hook(HookKind::Notification, 4_000)];
+          f.disk_status = DiskStatus::Waiting;
+          f.waiting_for = Some("Bash command needs approval".to_string());
           f.tab_focused = true;
           let t = derive(Some(&prev), &f, &th(), 5_000).unwrap();
           assert_eq!(t.state, SessionState::Blocked);
@@ -1679,7 +1750,8 @@ Rule 2 is what stops a `Done → Blocked` transition from inheriting the `Done`'
           let prev = tracked(SessionState::Blocked, 1, 1_000);
           assert!(prev.show_alert());
           let mut f = facts();
-          f.hook_events = vec![hook(HookKind::Notification, 2_000)];
+          f.disk_status = DiskStatus::Waiting;
+          f.waiting_for = Some("Bash command needs approval".to_string());
           f.tab_focused = true;
           let t = derive(Some(&prev), &f, &th(), 3_000).unwrap();
           assert_eq!(t.state, SessionState::Blocked, "you still have not answered it");
@@ -1703,9 +1775,10 @@ Rule 2 is what stops a `Done → Blocked` transition from inheriting the `Done`'
           let t = derive(None, &facts(), &th(), 1_000).unwrap();
           assert_eq!((t.state, t.attention_gen), (SessionState::Busy, 0));
 
-          // a permission prompt lands
+          // a permission prompt lands: the session file flips to `waiting`
           let mut f = facts();
-          f.hook_events = vec![hook(HookKind::Notification, 2_000)];
+          f.disk_status = DiskStatus::Waiting;
+          f.waiting_for = Some("Bash command needs approval".to_string());
           let t = derive(Some(&t), &f, &th(), 2_500).unwrap();
           assert_eq!((t.state, t.attention_gen), (SessionState::Blocked, 1));
           assert!(t.show_alert());
@@ -1715,9 +1788,10 @@ Rule 2 is what stops a `Done → Blocked` transition from inheriting the `Done`'
           assert_eq!((t.state, t.attention_gen), (SessionState::Busy, 1));
           assert!(!t.show_alert());
 
-          // it finishes
+          // it finishes: the file flips to `idle`, and rule 8 fires because the
+          // Busy tick in between means this is a fresh finish
           let mut f = facts();
-          f.hook_events = vec![hook(HookKind::Stop, 4_000)];
+          f.disk_status = DiskStatus::Idle;
           let t = derive(Some(&t), &f, &th(), 4_500).unwrap();
           assert_eq!((t.state, t.attention_gen), (SessionState::Done, 2));
           assert!(t.show_alert(), "a fresh finish alerts even though the prompt was acked");
@@ -1744,7 +1818,7 @@ Rule 2 is what stops a `Done → Blocked` transition from inheriting the `Done`'
   cargo test -p fleet-core state::tests::
   ```
 
-  Expect `test result: ok. 58 passed; 0 failed`. If `done_to_blocked_starts_a_new_generation_...` fails with `attention_gen: 1`, the generation bump was gated on `!prev.state.needs_attention()` instead of on the state simply having changed.
+  Expect `test result: ok. 55 passed; 0 failed`. If `done_to_blocked_starts_a_new_generation_...` fails with `attention_gen: 1`, the generation bump was gated on `!prev.state.needs_attention()` instead of on the state simply having changed.
 
 - [ ] **Step 8: Commit**
 
@@ -1786,11 +1860,12 @@ Both timers are measured from `entered_at`, matching the design's §8 table, who
 
   #[cfg(test)]
   mod tests {
-      // `use super::*` already carries Facts, SessionId, SessionState,
-      // Thresholds and Tracked in via this module's own imports.
+      // `use super::*` carries Facts, SessionId, SessionState, Thresholds and
+      // Tracked in via the module's own imports — the ones Step 3 adds, which
+      // is why this file does not compile until Step 3 lands.
       use super::*;
-      use crate::state::{HookKind, derive};
-      use crate::testkit::{facts, hook, th, tracked};
+      use crate::state::{DiskStatus, derive};
+      use crate::testkit::{facts, th, tracked};
 
       #[test]
       fn a_calm_session_never_escalates() {
@@ -1912,7 +1987,8 @@ Both timers are measured from `entered_at`, matching the design's §8 table, who
           prev.renotified = true;
 
           let mut f = facts();
-          f.hook_events = vec![hook(HookKind::Notification, 400_000)];
+          f.disk_status = DiskStatus::Waiting;
+          f.waiting_for = Some("Bash command needs approval".to_string());
           let t = derive(Some(&prev), &f, &th(), 400_500).unwrap();
           assert_eq!(t.attention_gen, 2);
 
@@ -1987,10 +2063,7 @@ Both timers are measured from `entered_at`, matching the design's §8 table, who
   pub(crate) mod testkit;
 
   pub use alert::{Effect, escalate};
-  pub use state::{
-      derive, DiskStatus, Facts, HookEvent, HookKind, Millis, SessionId, SessionState, Thresholds,
-      Tracked,
-  };
+  pub use state::{derive, DiskStatus, Facts, Millis, SessionId, SessionState, Thresholds, Tracked};
   ```
 
 - [ ] **Step 2: Run it and see it fail**
@@ -1999,7 +2072,7 @@ Both timers are measured from `entered_at`, matching the design's §8 table, who
   cargo test -p fleet-core alert::
   ```
 
-  Expected failure: `error[E0425]: cannot find function escalate in this scope`, plus `cannot find type Effect in this scope`.
+  Expected failure: `error[E0425]: cannot find function escalate in this scope`, plus `cannot find type Effect in this scope` and `cannot find type SessionState in this scope` — `alert.rs` has no `use crate::state::{…}` line until Step 3, so `use super::*` has nothing yet to re-export.
 
 - [ ] **Step 3: Implement `Effect` and `escalate`**
 
@@ -2085,7 +2158,7 @@ Both timers are measured from `entered_at`, matching the design's §8 table, who
   cargo test -p fleet-core
   ```
 
-  Expect `test result: ok. 71 passed; 0 failed`. If `the_re_notification_fires_once_at_renotify_after_...` fires at 331_000 instead of 301_000, the second rung was measured from `notified_at` rather than from `entered_at`.
+  Expect `test result: ok. 68 passed; 0 failed`. If `the_re_notification_fires_once_at_renotify_after_...` fires at 331_000 instead of 301_000, the second rung was measured from `notified_at` rather than from `entered_at`.
 
 - [ ] **Step 5: Commit**
 
@@ -2489,7 +2562,13 @@ Two small pieces are hand-rolled rather than pulled in as dependencies, because 
   /// Every struct here carries `#[serde(default)]`, so a partial file fills the
   /// rest from the defaults and an unknown key is simply ignored. `~/.claude` is
   /// not the only schema that drifts.
-  #[derive(Clone, Debug, Serialize, Deserialize)]
+  ///
+  /// `Config` **derives** `Default` — each of its three fields already has one,
+  /// so a hand-written impl would be exactly what `clippy::derivable_impls`
+  /// rejects under `-D warnings`. The three field structs below cannot derive
+  /// it, because their defaults are `Edge::Right`, `320.0`, `"30s"` and so on
+  /// rather than zeroes and empty strings.
+  #[derive(Clone, Debug, Default, Serialize, Deserialize)]
   #[serde(default)]
   pub struct Config {
       pub panel: PanelCfg,
@@ -2520,16 +2599,6 @@ Two small pieces are hand-rolled rather than pulled in as dependencies, because 
   #[serde(default)]
   pub struct FocusCfg {
       pub prefer: Vec<String>,
-  }
-
-  impl Default for Config {
-      fn default() -> Self {
-          Config {
-              panel: PanelCfg::default(),
-              alert: AlertCfg::default(),
-              focus: FocusCfg::default(),
-          }
-      }
   }
 
   impl Default for PanelCfg {
@@ -2645,15 +2714,16 @@ Two small pieces are hand-rolled rather than pulled in as dependencies, because 
   cargo clippy --workspace --all-targets -- -D warnings
   ```
 
-  `cargo fmt` will reflow some of the code above; that is expected, take its output as authoritative. All three must be clean before the phase closes. Expect `90 passed` across the two crates (71 in `fleet-core`, 19 in `agent-fleet`).
+  `cargo fmt` will reflow some of the code above; that is expected, take its output as authoritative. All three must be clean before the phase closes. Expect `87 passed` across the two crates (68 in `fleet-core` — 55 in `state`, 13 in `alert` — and 19 in `agent-fleet`).
 
 - [ ] **Step 13: Confirm `fleet-core` is still pure, then commit the phase**
 
   ```bash
-  grep -rnE 'std::(fs|time|net|process|env)|SystemTime|Instant' fleet-core/src --include='*.rs'
+  grep -rnE 'std::(fs|time|net|process|env)|SystemTime|Instant' fleet-core/src --include='*.rs' \
+    | grep -vE ':[0-9]+:\s*//'
   ```
 
-  Expect no output. Any hit outside `#[cfg(test)]` means logic drifted into the core that belongs in the shell.
+  Expect no output. Any hit means logic drifted into the core that belongs in the shell. The second `grep` drops comment lines: `Millis`'s own doc comment says the core "never holds an `Instant`", and without the filter that sentence trips its own check.
 
   ```bash
   git add -A
@@ -2664,12 +2734,14 @@ Two small pieces are hand-rolled rather than pulled in as dependencies, because 
 
 ## Phase 1 done when
 
-- [ ] `cargo test --workspace` passes — 90 tests, all of them I/O-free except the four config tests that write to a scratch directory.
+- [ ] `cargo test --workspace` passes — 87 tests, all of them I/O-free except the four config tests that write to a scratch directory.
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` is clean.
 - [ ] `fleet-core/Cargo.toml` lists `serde` and nothing else.
 - [ ] `cargo run -p agent-fleet` prints a config path and the three thresholds.
-- [ ] The seven transition rules are each covered by a test named for the rule, and rule 3 has explicit coverage for the `Notification`-then-`Stop` case resolving to `Done`.
+- [ ] All **eight** transition rules are covered by tests named for the rule: `rule_1_*`, `rule_2_*` (Task 5), `rule_3_*` (Task 6), `rule_4_*` (Task 6b), `rule_5_*` through `rule_8_*` (Task 5).
+- [ ] `rule_4_shell_never_raises_done` passes. A `shell` session reaching `Done` is a false alert on every `!`, in every session — the loudest possible way for this phase to be wrong.
 - [ ] `done_to_blocked_starts_a_new_generation_and_does_not_inherit_the_ack` passes. If only one test survives this phase, it is that one.
+- [ ] `grep -rni 'hook' fleet-core/src agent-fleet/src` returns nothing. That layer is cut (see the Amendment); no name from it should have been typed anywhere.
 
 ## Handoff to Phase 2
 

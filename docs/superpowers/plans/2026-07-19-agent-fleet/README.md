@@ -20,24 +20,45 @@ Build in this order. Phases 1–3 yield a fully headless, verifiable tracker —
 |---|---|---|---|
 | **1** | [`phase-1-core.md`](phase-1-core.md) | workspace, `config`, `fleet-core` | The complete attention model: six states, transition rules, generation-keyed ack, escalation timers. Fake clock, zero I/O. |
 | **2** | [`phase-2-readers.md`](phase-2-readers.md) | `discovery`, `activity`, `ProcessTree` | `~/.claude` → `Vec<Facts>`: liveness-checked session enumeration, current-step resolution, incremental transcript tails. |
-| **3** | [`phase-3-watch-loop.md`](phase-3-watch-loop.md) | `watch`, `hooks::log`, `Roster`, `agent-fleet watch` | A headless binary that tracks real sessions and prints every transition. **The first end-to-end milestone.** |
+| **3** | [`phase-3-watch-loop.md`](phase-3-watch-loop.md) | `watch`, `Roster`, `agent-fleet watch` | A headless binary that tracks real sessions and prints every transition. **The first end-to-end milestone.** |
 | **4** | [`phase-4-focus.md`](phase-4-focus.md) | `focus`, `agent-fleet focus <pid>` | Click-target resolution: `/proc` walk → Konsole DBus → exact tab, with X11 fallback. Exercisable from a shell. |
-| **5** | [`phase-5-notify-hooks.md`](phase-5-notify-hooks.md) | `notify_out`, `hooks::install`, CLI | Escalating desktop notifications. **The hooks half is optional** — see the correction note below. |
+| **5** | [`phase-5-notify.md`](phase-5-notify.md) | `notify_out`, CLI wiring | Escalating desktop notifications actually firing. |
 | **6** | [`phase-6-panel.md`](phase-6-panel.md) | `ui`, `theme`, `main` | The running overlay: transparent always-on-top panel, click-to-focus, verified against the design screenshots. |
 
 > **⚠ Correction landed after the phase files were drafted — read before Phase 1.**
 > The spec originally recorded "only `busy`/`idle` are ever written" as a verified
 > finding, and the hook layer existed to work around it. **That was wrong.**
-> `status` is three-valued (`busy | idle | waiting`) and `waitingFor` names the
-> reason — so `Blocked` is directly readable from the filesystem, is *stable* rather
-> than surviving a single tick, and arrives with a ready-made step string. See spec
-> §3 "Correction" and §5 rule 3.
+> `status` is **four**-valued — the writer validates against
+> `lGg = ["busy","shell","idle","waiting"]` — and `waitingFor` names the reason.
+> So `Blocked` is directly readable from the filesystem, is *stable* rather than
+> surviving a single tick, and arrives with a ready-made step string. Sampling live
+> files missed `waiting` once and `shell` twice; only reading the whitelist settled
+> it. See spec §3 "Correction" and §5 rules 3–4.
 >
-> Consequences for the plan: `DiskStatus` has a third variant (below); `Facts` and
-> `SessionMeta` carry `waiting_for`; transition rule 3 is `Waiting → Blocked` and
-> the old hook rule shifts to 4; **Phase 5's hooks half is now optional polish** —
-> a build without it delivers all six states. Any phase file still asserting the
-> two-valued behaviour is stale on that point and the canonical types here win.
+> Consequences for the plan, in order of how much they change what you build:
+>
+> 1. `DiskStatus` has **four** variants (below); `Facts` and `SessionMeta` carry
+>    `waiting_for`.
+> 2. Transition rule 3 is `Waiting → Blocked`, and it is what makes `Blocked` a
+>    *stable* state rather than one surviving a single tick. Rule 4 is
+>    `Shell → Idle`, which must **never** fall through to `Done` — otherwise
+>    typing `!` in any session raises a false alert thirty seconds later.
+>    **Eight rules total.**
+> 3. **Hooks are cut entirely** (spec §2 "Why hooks were cut"). `HookEvent`,
+>    `HookKind`, `Facts::hook_events`, `HookEventLog` and the rule consuming them
+>    are gone. Phase 5 is notifications only, and `agent-fleet` never writes to
+>    `~/.claude` at all.
+>
+> The phase files were drafted before all of this and have since been revised to
+> match. Where any of them still disagrees with this README, **the canonical types
+> here win.** Two tasks are struck through in place and must NOT be built:
+> `phase-3-watch-loop.md` Task 3 (`HookEventLog`) and `phase-5-notify.md` Tasks 3–6
+> (`install-hooks` and friends). Everything else is live.
+>
+> **`phase-1-core.md` Task 6 is live** — it was *repurposed*, not cut. It now
+> implements rule 3 (`Waiting → Blocked`), and Task 6b implements rule 4
+> (`Shell → Idle`). Skipping either leaves `Blocked` unreachable and makes every
+> `!` in a session raise a false alert.
 
 > **Phase 6 visual design (authoritative):** the panel's look is fixed by the imported Claude Design project, vendored in **[`docs/design/`](../../../design/)** — design tokens, per-screen anatomy, and HTML→egui translation notes in [`DESIGN.md`](../../../design/DESIGN.md); pixel references in [`screens/`](../../../design/screens/). `phase-6-panel.md` builds `src/ui/theme.rs` from it (Task 1) and verifies the running app against the screenshots (final task). **Those tokens override any placeholder colour sketched in any plan file.**
 
@@ -50,7 +71,7 @@ Each phase file repeats the plan header, its own goal, and per-task `Interfaces:
 - **Rust 2024 edition.** Workspace at the repo root; members `fleet-core`, `agent-fleet`.
 - **`fleet-core` stays pure.** Its `Cargo.toml` may depend on `serde` only. No `std::fs`, no `std::time`, no `egui`, no networking — ever. Purity is enforced structurally by the crate boundary; if a task tempts you to add an I/O dep to `fleet-core`, the logic belongs in `agent-fleet` instead.
 - **All timestamps are `Millis = u64`** — milliseconds since the Unix epoch, exactly as `~/.claude/sessions/*.json` writes them. Never use `SystemTime` or `Instant` inside `fleet-core`; the binary converts once at the boundary. This is what makes the fake clock trivial.
-- **`agent-fleet` is read-only on `~/.claude`.** It writes only to `~/.config/agent-fleet/` and `~/.local/state/agent-fleet/`. The single exception is `install-hooks` (Phase 5), which must back up, be idempotent, and write atomically via temp-and-rename.
+- **`agent-fleet` is read-only on `~/.claude`, without exception.** It writes only to `~/.config/agent-fleet/`. No code path opens anything under `~/.claude` for writing — hooks were cut precisely so this invariant needs no defending (spec §2, §10).
 - **Never trust `status`.** A session file is authoritative for *what Claude said*, never for *whether the process exists*. Every read path liveness-checks `pid` **and** `procStart` against `/proc/<pid>/stat` field 22.
 - **Tolerant parsing.** Unknown JSON fields are ignored; missing fields degrade fidelity and never panic. `~/.claude` is another program's implementation detail with no compatibility guarantee.
 - **No `unwrap()` / `expect()` / `panic!()` outside `#[cfg(test)]`.** Use `anyhow::Result` in the binary and total functions in the core.
@@ -72,11 +93,12 @@ pub type Millis = u64;                      // ms since Unix epoch
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct SessionId(pub String);
 
-/// The three values Claude Code's status writer emits. Verified against the
-/// writer itself (spec §3), not sampled from output. Any OTHER value read from
-/// disk maps to `Idle` and must fire the drift canary — see Phase 3's replay test.
+/// The four values Claude Code's status writer emits, read off its own
+/// whitelist (`lGg = ["busy","shell","idle","waiting"]`, spec §3) rather than
+/// sampled from live files — sampling missed two of them. Any OTHER value maps
+/// to `Idle` and must fire the drift canary; see Phase 3's replay test.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum DiskStatus { Busy, Idle, Waiting }
+pub enum DiskStatus { Busy, Shell, Idle, Waiting }
 
 // ---- state ----
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -86,13 +108,6 @@ impl SessionState {
     pub fn needs_attention(self) -> bool;   // Done | Blocked | Stalled | Failed
     pub fn label(self) -> &'static str;     // "Busy" | "Idle" | "Done" | …
 }
-
-// ---- hook input ----
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum HookKind { Notification, Stop }
-
-#[derive(Clone, Copy, Debug)]
-pub struct HookEvent { pub kind: HookKind, pub at: Millis }
 
 // ---- the per-tick snapshot the binary assembles ----
 #[derive(Clone, Debug)]
@@ -108,7 +123,6 @@ pub struct Facts {
     pub process_live: bool,                 // pid alive AND procStart matches
     pub last_activity_at: Millis,
     pub step: String,
-    pub hook_events: Vec<HookEvent>,        // arrived since the last tick
     pub tab_focused: bool,
 }
 
@@ -256,25 +270,16 @@ impl ActivityReader {
 }
 ```
 
-### `agent-fleet` watch + hooks (Phase 3, 5)
+### `agent-fleet` watch (Phase 3)
 
 ```rust
 pub struct Watcher { /* … */ }
 
 impl Watcher {
-    pub fn new(claude_dir: &Path, state_dir: &Path) -> anyhow::Result<Self>;
+    pub fn new(claude_dir: &Path) -> anyhow::Result<Self>;
     /// Blocks until a change is seen or `timeout` elapses. Coalesces bursts.
     /// Returns true if a change occurred.
     pub fn wait(&self, timeout: std::time::Duration) -> bool;
-}
-
-pub struct HookEventLog { /* path + byte offset */ }
-
-impl HookEventLog {
-    pub fn new(path: PathBuf) -> Self;
-    /// Reads complete lines appended since the last call.
-    pub fn drain(&mut self) -> Vec<(SessionId, HookEvent)>;
-    pub fn path() -> PathBuf;   // ~/.local/state/agent-fleet/events.jsonl
 }
 ```
 

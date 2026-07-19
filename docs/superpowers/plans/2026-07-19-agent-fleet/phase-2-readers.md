@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans. Steps use `- [ ]`. Canonical types in [README.md](README.md). **Depends on Phase 1.**
 
-**Goal:** Turn the `~/.claude` directory into `Vec<SessionMeta>` + per-session `Activity` — every row liveness-checked against `/proc`, every current step resolved through the four-rung fallback chain, every transcript read incrementally and never whole.
+**Goal:** Turn the `~/.claude` directory into `Vec<SessionMeta>` + per-session `Activity` — every row liveness-checked against `/proc`, every current step resolved through the five-rung fallback chain, every transcript read incrementally and never whole.
 
 **Architecture:** Three modules in the `agent-fleet` binary crate. `proc` puts the OS behind the `ProcessTree` trait (`ProcFs` for Linux, `FakeTree` for tests) so liveness is injectable and macOS is an added impl rather than a rewrite. `discovery` parses `sessions/*.json` into `SessionMeta` and asks `ProcessTree` — never the file — whether the process exists. `activity` holds a byte offset per session, reads only the delta, and resolves the current step. All three degrade on bad input; none of them can panic.
 
@@ -20,23 +20,32 @@ Everything below was read off a live install before this plan was written. Fixtu
 {"pid":131419,"sessionId":"e5cc6d48-a8c9-4b17-b619-ef3065154ec3","cwd":"/home/fxxx/projects/claude-overlay","startedAt":1784452867509,"procStart":"9027978","version":"2.1.215","peerProtocol":1,"kind":"interactive","entrypoint":"cli","name":"claude-overlay-4f","nameSource":"derived","status":"busy","updatedAt":1784457059237,"statusUpdatedAt":1784457059237}
 ```
 
-**A third `status` value exists** — this phase found it, and it changed the design. The spec's §3 table originally said only `busy`/`idle` are written. That was wrong:
+**`status` is four-valued, and sampling found only half of it.** The spec's §3 table originally said only `busy`/`idle` are ever written. That was wrong twice over: the first sweep of live files saw `busy`/`idle`, a second sweep added `waiting`, and `shell` surfaced only when a session happened to be sitting at a shell prompt. A `waiting` row looks like this —
 
 ```json
 {"pid":7857,...,"status":"waiting","updatedAt":1784456206468,"statusUpdatedAt":1784456206468,"waitingFor":"input needed"}
 ```
 
-**The spec and canonical types have since been corrected** (spec §3 "Correction"; README `DiskStatus`). `DiskStatus` is now **three-valued** and `SessionMeta`/`Facts` carry `waiting_for`:
+— but no amount of further sampling would have terminated. What terminated it was reading the writer's own validator, which checks every value against an explicit list before writing it (spec §3):
 
-```rust
-pub enum DiskStatus { Busy, Idle, Waiting }
+```js
+lGg = ["busy", "shell", "idle", "waiting"];
 ```
 
-This matters far beyond a parse arm: `status == "waiting"` *is* the `Blocked` signal, so `Blocked` is readable straight from the filesystem, arrives with a ready-made reason string, and is stable rather than surviving a single tick. The hook layer that existed to work around its supposed absence is now optional polish.
+**That whitelist is the authoritative domain — four values, no more.** The spec and the canonical types have been corrected accordingly (spec §3 "Correction"; README `DiskStatus`): `DiskStatus` is **four**-valued, and `SessionMeta`/`Facts` carry `waiting_for`.
 
-`parse_status` therefore maps `"busy"` → `Busy`, `"waiting"` → `Waiting`, `"idle"` → `Idle`, and **any other value** → `Idle` *plus a warning log* — never silently. An unknown value means Claude Code grew a fourth state and this reader has gone stale; a wrong `Idle` merely shows an extra amber row for one tick, whereas a wrong `Busy` would hide the session until the stall timer. Phase 3's replay test asserts the canary fires.
+```rust
+pub enum DiskStatus { Busy, Shell, Idle, Waiting }
+```
 
-`waitingFor` is parsed into `SessionMeta::waiting_for` and becomes the step text for a blocked row, ahead of every rung of the normal fallback chain.
+Two of the four matter far beyond a parse arm:
+
+- **`waiting` *is* the `Blocked` signal.** `Blocked` is readable straight from the filesystem, arrives with a ready-made reason string in `waitingFor`, and is *stable* rather than surviving a single tick (spec §5 rule 3). The hook layer that existed to work around its supposed absence is cut entirely, and `agent-fleet` never writes to `~/.claude`.
+- **`shell` must not be folded into `idle` here.** It means the user has dropped that session to a shell and is sitting *in* it. Spec §5 rule 4 short-circuits `Shell → Idle` and never lets it reach `Done` — otherwise typing `!` in any session raises a false alert thirty seconds later. Rule 4 is only expressible if this reader hands the core a value it can tell apart, so `Shell` survives as its own variant all the way out of `discover`.
+
+`parse_status` therefore maps `"busy"` → `Busy`, `"shell"` → `Shell`, `"idle"` → `Idle`, `"waiting"` → `Waiting`, and **any other value** → `Idle` *plus a warning log* — never silently. An unknown value means Claude Code grew a fifth state and this reader has gone stale; a wrong `Idle` merely shows an extra amber row for one tick, whereas a wrong `Busy` would hide the session until the stall timer. Phase 3's replay test asserts the canary fires.
+
+`waitingFor` is parsed into `SessionMeta::waiting_for` and becomes the step text for a blocked row — **rung 0**, above every rung of the normal fallback chain.
 
 **`/proc/<pid>/stat`** — field 22 equals `procStart` exactly:
 
@@ -614,14 +623,15 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
       pub started_at: Millis,
       pub proc_start: String,
       pub status: DiskStatus,
+      pub waiting_for: Option<String>,   // see note below
       pub status_updated_at: Millis,
       pub updated_at: Millis,
-      pub live: bool,          // see note below
+      pub live: bool,                    // see note below
   }
   pub fn discover(claude_dir: &Path, tree: &dyn ProcessTree) -> Vec<SessionMeta>;
   ```
 
-> **`live` is a deliberate addition to the canonical `SessionMeta`.** The nine canonical fields keep their exact names and types. `live` is appended because `Facts.process_live` must be able to be `false` — spec §5 rule 2 is `!process_live → Failed`, so a crashed session has to survive discovery rather than be filtered out of it. Without the field, `discover`'s `tree` parameter has nothing to do and `Failed` becomes unreachable. Phase 3 maps `SessionMeta.live → Facts.process_live` directly.
+> **All eleven fields are canonical** — the README lists exactly these names and types, and none of them may be renamed or dropped. Two are worth a sentence each. `waiting_for` carries the `waitingFor` reason string; it is the step text of a `Blocked` row (spec §5 rule 3) and rung 0 of the step chain built in Tasks 5–7, so losing it costs the panel the only thing it can say about a session that is asking for something. `live` exists because `Facts.process_live` must be able to be `false` — spec §5 rule 2 is `!process_live → Failed`, so a crashed session has to survive discovery rather than be filtered out of it. Without the field, `discover`'s `tree` parameter has nothing to do and `Failed` becomes unreachable. Phase 3 maps `SessionMeta.live → Facts.process_live` and `SessionMeta.waiting_for → Facts.waiting_for` directly.
 
 - [ ] **Step 1: Add `serde_json`**
 
@@ -648,9 +658,16 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
       /// Verbatim `~/.claude/sessions/14188.json`.
       const REAL_IDLE: &str = r#"{"pid":14188,"sessionId":"60917bcb-c801-4b49-989c-5fa53bae52a4","cwd":"/home/fxxx/projects/theopengrid","startedAt":1784364925452,"procStart":"234057","version":"2.1.214","peerProtocol":1,"kind":"interactive","entrypoint":"cli","name":"theopengrid-4f","nameSource":"derived","status":"idle","updatedAt":1784452731075,"statusUpdatedAt":1784452731075}"#;
 
-      /// Verbatim `~/.claude/sessions/7857.json` — the undocumented third
-      /// status value, with a field the spec never mentions.
+      /// Verbatim `~/.claude/sessions/7857.json` — `waiting`, carrying the
+      /// `waitingFor` reason the spec's original §3 table never mentioned.
       const REAL_WAITING: &str = r#"{"pid":7857,"sessionId":"0aaff2e7-df0e-450a-823c-a66903e5e37a","cwd":"/home/fxxx/projects/mrtdoku","startedAt":1784364059018,"procStart":"147426","version":"2.1.214","peerProtocol":1,"kind":"interactive","entrypoint":"cli","name":"mrtdoku-9f","nameSource":"derived","status":"waiting","updatedAt":1784456206468,"statusUpdatedAt":1784456206468,"waitingFor":"input needed"}"#;
+
+      /// `~/.claude/sessions/3994.json`. Its `pid`, `name` and `status` are
+      /// verbatim from the sweep recorded in `phase-5-notify.md` Task 8 Step 2
+      /// — the only sighting of `shell` in a live file, and the value two
+      /// separate sampling passes missed. The remaining keys follow the
+      /// identical shape every other session file uses.
+      const REAL_SHELL: &str = r#"{"pid":3994,"sessionId":"1f5b0c62-9a41-4f8e-9c2d-7b0e5a3d1c44","cwd":"/home/fxxx/projects/fastcull","startedAt":1784361442018,"procStart":"88613","version":"2.1.214","peerProtocol":1,"kind":"interactive","entrypoint":"cli","name":"fastcull-7b","nameSource":"derived","status":"shell","updatedAt":1784455938114,"statusUpdatedAt":1784455938114}"#;
 
       /// A tree in which every real fixture pid is alive with its real start time.
       fn all_alive() -> FakeTree {
@@ -658,6 +675,7 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
               .alive(131419, "9027978")
               .alive(14188, "234057")
               .alive(7857, "147426")
+              .alive(3994, "88613")
       }
 
       #[test]
@@ -676,23 +694,92 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
           assert_eq!(m.started_at, 1_784_452_867_509);
           assert_eq!(m.proc_start, "9027978");
           assert_eq!(m.status, DiskStatus::Busy);
+          assert_eq!(m.waiting_for, None, "only a waiting session waits for anything");
           assert_eq!(m.status_updated_at, 1_784_457_059_237);
           assert_eq!(m.updated_at, 1_784_457_059_237);
       }
 
-      #[test]
-      fn unknown_status_values_map_to_idle() {
-          let d = TempDir::new("discover-waiting");
-          d.write("sessions/14188.json", REAL_IDLE);
-          d.write("sessions/7857.json", REAL_WAITING);
-          d.write(
-              "sessions/500.json",
-              r#"{"pid":500,"sessionId":"aaaaaaaa-0000-0000-0000-000000000000","status":"thinking-very-hard"}"#,
-          );
+      // One test per whitelisted value. The whitelist — not observation — is
+      // the domain (`lGg`, spec §3): sampling live files missed `waiting`
+      // once and `shell` twice, so each of the four is pinned on its own and
+      // a regression names the exact value it broke.
 
-          let found = discover(d.path(), &all_alive().alive(500, ""));
-          assert_eq!(found.len(), 3);
-          assert!(found.iter().all(|m| m.status == DiskStatus::Idle));
+      #[test]
+      fn the_whitelist_maps_busy_to_busy() {
+          assert_eq!(parse_status(Some("busy")), DiskStatus::Busy);
+      }
+
+      #[test]
+      fn the_whitelist_maps_shell_to_shell() {
+          // Never `Idle` at this layer. Spec §5 rule 4 folds `Shell` into
+          // `Idle` one layer up, and it can only do that if the reader hands
+          // it a distinguishable value; collapsing the two here makes rule 4
+          // unwritable and every `!` a false alert thirty seconds later.
+          assert_eq!(parse_status(Some("shell")), DiskStatus::Shell);
+      }
+
+      #[test]
+      fn the_whitelist_maps_idle_to_idle() {
+          assert_eq!(parse_status(Some("idle")), DiskStatus::Idle);
+      }
+
+      #[test]
+      fn the_whitelist_maps_waiting_to_waiting() {
+          assert_eq!(parse_status(Some("waiting")), DiskStatus::Waiting);
+      }
+
+      #[test]
+      fn an_unwhitelisted_status_maps_to_idle_and_warns_once() {
+          // A value outside `lGg` means Claude Code grew a fifth state and
+          // this reader has gone stale. It must degrade to `Idle` *and* say
+          // so — a silent absorb is precisely the failure that produced this
+          // correction in the first place.
+          assert!(!KNOWN_STATUSES.contains(&"cartwheeling"));
+          assert_eq!(parse_status(Some("cartwheeling")), DiskStatus::Idle);
+
+          // The canary fires on first sighting and then shuts up: `watch`
+          // runs for days at roughly 1 Hz, and a per-tick warning would bury
+          // the log it is supposed to stand out in.
+          assert!(
+              !first_unknown_sighting("cartwheeling"),
+              "parse_status already reported this value once"
+          );
+          assert!(first_unknown_sighting("somersaulting"), "a new value warns");
+          assert!(!first_unknown_sighting("somersaulting"), "but only once");
+
+          // A missing field is not drift — it is an older writer or a torn
+          // write, and it degrades quietly.
+          assert_eq!(parse_status(None), DiskStatus::Idle);
+      }
+
+      #[test]
+      fn a_waiting_session_carries_its_reason() {
+          // The real observed shape: `waiting` never arrives alone. This
+          // string is the step text of the `Blocked` row (spec §5 rule 3),
+          // so dropping it here costs the panel everything it can say about
+          // a session that is asking for something.
+          let d = TempDir::new("discover-waiting");
+          d.write("sessions/7857.json", REAL_WAITING);
+
+          let found = discover(d.path(), &all_alive());
+          assert_eq!(found.len(), 1);
+          assert_eq!(found[0].status, DiskStatus::Waiting);
+          assert_eq!(found[0].waiting_for.as_deref(), Some("input needed"));
+      }
+
+      #[test]
+      fn a_shell_session_is_read_as_shell_not_idle() {
+          let d = TempDir::new("discover-shell");
+          d.write("sessions/3994.json", REAL_SHELL);
+
+          let found = discover(d.path(), &all_alive());
+          assert_eq!(found.len(), 1);
+          assert_eq!(
+              found[0].status,
+              DiskStatus::Shell,
+              "folding shell into idle here makes spec §5 rule 4 unwritable"
+          );
+          assert_eq!(found[0].waiting_for, None);
       }
 
       #[test]
@@ -746,6 +833,7 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
           assert_eq!(m.started_at, 0);
           assert_eq!(m.proc_start, "");
           assert_eq!(m.status, DiskStatus::Idle);
+          assert_eq!(m.waiting_for, None);
           assert_eq!(m.updated_at, 0);
       }
 
@@ -784,6 +872,9 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
   Expected failure:
   ```
   error[E0425]: cannot find function `discover` in this scope
+  error[E0425]: cannot find function `parse_status` in this scope
+  error[E0425]: cannot find function `first_unknown_sighting` in this scope
+  error[E0425]: cannot find value `KNOWN_STATUSES` in this scope
   error[E0412]: cannot find type `PathBuf` in this scope
   error[E0433]: failed to resolve: use of undeclared type `DiskStatus`
   ```
@@ -798,7 +889,9 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
   use crate::proc::ProcessTree;
   use fleet_core::{DiskStatus, Millis, SessionId};
   use serde::Deserialize;
+  use std::collections::BTreeSet;
   use std::path::{Path, PathBuf};
+  use std::sync::Mutex;
 
   /// One `~/.claude/sessions/<pid>.json`, as read.
   ///
@@ -813,6 +906,11 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
       pub started_at: Millis,
       pub proc_start: String,
       pub status: DiskStatus,
+      /// The `waitingFor` reason, present only when `status == Waiting`.
+      /// Claude Code picks it per dialog, so it is a better step string than
+      /// anything this reader could derive: it is rung 0 of the step chain
+      /// (Tasks 5–7) and the step text of a `Blocked` row (spec §5 rule 3).
+      pub waiting_for: Option<String>,
       pub status_updated_at: Millis,
       pub updated_at: Millis,
       /// `pid` exists **and** `procStart` matches `/proc/<pid>/stat` field 22.
@@ -823,7 +921,7 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
   /// The wire shape. Every field is optional on purpose: `~/.claude` is
   /// another program's implementation detail and carries no compatibility
   /// guarantee, so a renamed or dropped key must cost fidelity, never
-  /// stability. Unknown keys (`version`, `kind`, `waitingFor`, …) are ignored.
+  /// stability. Unknown keys (`version`, `kind`, `nameSource`, …) are ignored.
   #[derive(Deserialize)]
   #[serde(rename_all = "camelCase")]
   struct RawSession {
@@ -834,21 +932,66 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
       started_at: Option<Millis>,
       proc_start: Option<String>,
       status: Option<String>,
+      waiting_for: Option<String>,
       status_updated_at: Option<Millis>,
       updated_at: Option<Millis>,
   }
 
-  /// `"busy"` is the only value that asserts the session is working.
+  /// Claude Code's own whitelist, read out of its status writer rather than
+  /// sampled from live files: `lGg = ["busy","shell","idle","waiting"]`
+  /// (spec §3). Sampling missed `waiting` once and `shell` twice; the list is
+  /// the authority. Extend it only alongside a dated entry in the
+  /// FALSIFICATION LOG that Phase 3's replay test carries.
+  const KNOWN_STATUSES: [&str; 4] = ["busy", "shell", "idle", "waiting"];
+
+  /// Unknown status strings already reported. `watch` runs for days at
+  /// roughly 1 Hz, so an undeduplicated canary would print the same line tens
+  /// of thousands of times and stop being read.
+  static REPORTED_UNKNOWN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+  /// True the first time `raw` is seen, false forever after. Split out from
+  /// the warning itself so the dedupe has a test that never captures stderr.
+  fn first_unknown_sighting(raw: &str) -> bool {
+      match REPORTED_UNKNOWN.lock() {
+          Ok(mut seen) => seen.insert(raw.to_string()),
+          // A poisoned lock means another thread panicked mid-insert.
+          // Warning twice beats going silent, so say yes.
+          Err(_) => true,
+      }
+  }
+
+  /// Each of the four whitelisted values to its own variant.
   ///
-  /// Everything else maps to `Idle`: `"idle"`, the `"waiting"` that 2.1.214
-  /// writes alongside `waitingFor`, a value invented next release, or a
-  /// missing field. The asymmetry is deliberate — a wrong `Idle` surfaces as
-  /// `Done` (amber, "look at me") within a tick, while a wrong `Busy` hides a
-  /// session that wants you until the stall timer fires minutes later.
+  /// `Shell` is deliberately **not** folded into `Idle` here. Spec §5 rule 4
+  /// does that one layer up, and it can only do so if this reader hands the
+  /// core a value it can tell apart: collapsing them here would make
+  /// `Shell → Idle` indistinguishable from `Idle → Done`, and typing `!` in
+  /// any session would raise a false alert thirty seconds later.
+  ///
+  /// Anything outside the whitelist maps to `Idle` **and warns** — never
+  /// silently. An unknown value means Claude Code grew a fifth state and this
+  /// reader has gone stale. The asymmetry is deliberate: a wrong `Idle`
+  /// surfaces as `Done` (amber, "look at me") within a tick, while a wrong
+  /// `Busy` hides a session that wants you until the stall timer fires
+  /// minutes later. Phase 3's replay test asserts this canary fires.
   fn parse_status(raw: Option<&str>) -> DiskStatus {
       match raw {
           Some("busy") => DiskStatus::Busy,
-          _ => DiskStatus::Idle,
+          Some("shell") => DiskStatus::Shell,
+          Some("idle") => DiskStatus::Idle,
+          Some("waiting") => DiskStatus::Waiting,
+          Some(other) => {
+              if first_unknown_sighting(other) {
+                  eprintln!(
+                      "agent-fleet: unknown session status {other:?} (expected one of \
+                       {KNOWN_STATUSES:?}); reading it as idle. Claude Code's status \
+                       whitelist has changed — see spec §3."
+                  );
+              }
+              DiskStatus::Idle
+          }
+          // A missing field is an older writer or a torn write, not drift.
+          None => DiskStatus::Idle,
       }
   }
 
@@ -885,6 +1028,15 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
           let proc_start = raw.proc_start.unwrap_or_default();
           let live = tree.is_live(pid, &proc_start);
           let updated_at = raw.updated_at.unwrap_or(0);
+          let status = parse_status(raw.status.as_deref());
+          // `waitingFor` is only meaningful beside `"status":"waiting"`. The
+          // writer leaves it absent or null otherwise, but a reason left over
+          // from a dialog that has since closed would be worse than none, so
+          // it is gated on the status rather than merely copied across.
+          let waiting_for = match status {
+              DiskStatus::Waiting => raw.waiting_for.filter(|w| !w.trim().is_empty()),
+              _ => None,
+          };
 
           out.push(SessionMeta {
               pid,
@@ -893,7 +1045,8 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
               name: raw.name.unwrap_or_else(|| format!("pid {pid}")),
               started_at: raw.started_at.unwrap_or(0),
               proc_start,
-              status: parse_status(raw.status.as_deref()),
+              status,
+              waiting_for,
               status_updated_at: raw.status_updated_at.unwrap_or(updated_at),
               updated_at,
               live,
@@ -911,12 +1064,12 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
   cd /home/fxxx/projects/agent-fleet && cargo test -p agent-fleet discovery::
   ```
 
-  Expected: `test result: ok. 7 passed; 0 failed`.
+  Expected: `test result: ok. 13 passed; 0 failed`.
 
 - [ ] **Step 6: Commit**
 
   ```bash
-  cd /home/fxxx/projects/agent-fleet && git add -A && git commit -m "phase-2: discover() enumerates sessions/*.json, tolerating torn and unknown shapes"
+  cd /home/fxxx/projects/agent-fleet && git add -A && git commit -m "phase-2: discover() enumerates sessions/*.json, all four whitelisted statuses plus waitingFor"
   ```
 
 ---
@@ -1013,7 +1166,7 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
   cd /home/fxxx/projects/agent-fleet && cargo test -p agent-fleet discovery::
   ```
 
-  Expected: `test result: ok. 12 passed; 0 failed`.
+  Expected: `test result: ok. 18 passed; 0 failed`.
 
   Now temporarily weaken `ProcFs`-independent behaviour by editing `FakeTree::is_live` in `agent-fleet/src/proc.rs` to ignore the start time:
 
@@ -1064,7 +1217,7 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
   }
   ```
 
-> This task builds the delta machinery and rung 4 of the step chain only. Tasks 6 and 7 add the rungs above it. Splitting it this way keeps each test honest: here the assertions are about *bytes*, not about meaning.
+> This task builds the delta machinery plus the two ends of the step chain — rung 0 (`waiting_for`) and rung 4 (the bare status). Both read `SessionMeta` alone and need none of the transcript machinery, so they land here; Tasks 6 and 7 fill in rungs 1–3 between them. Splitting it this way keeps each test honest: here the assertions are about *bytes* and about metadata, not about transcript meaning.
 
 - [ ] **Step 1: Write the incremental-read tests**
 
@@ -1091,9 +1244,19 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
               started_at: 1_784_452_867_509,
               proc_start: "9027978".to_string(),
               status,
+              waiting_for: None,
               status_updated_at: 1_784_457_059_237,
               updated_at: 1_784_457_059_237,
               live: true,
+          }
+      }
+
+      /// The same session holding a dialog open. `status == Waiting` arrives
+      /// with its reason in the real files, so the fixture does too.
+      fn meta_waiting(reason: &str) -> SessionMeta {
+          SessionMeta {
+              waiting_for: Some(reason.to_string()),
+              ..meta(DiskStatus::Waiting)
           }
       }
 
@@ -1109,9 +1272,33 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
           let d = TempDir::new("act-status");
           d.write(&transcript_rel(), &format!("{META_LINE}\n"));
 
+          // Rung 4, once per whitelisted value. `Shell` and `Waiting` are as
+          // real as the other two (spec §3 `lGg`) and must print as
+          // themselves rather than collapsing into `Idle`.
           let mut r = ActivityReader::new(d.path().to_path_buf());
           assert_eq!(r.read(&meta(DiskStatus::Busy)).step, "Busy");
+          assert_eq!(r.read(&meta(DiskStatus::Shell)).step, "Shell");
           assert_eq!(r.read(&meta(DiskStatus::Idle)).step, "Idle");
+          // A `Waiting` session with no reason recorded is the degenerate
+          // case: rung 0 has nothing to say and the chain falls all the way
+          // through rather than printing an empty step.
+          assert_eq!(r.read(&meta(DiskStatus::Waiting)).step, "Waiting");
+      }
+
+      #[test]
+      fn a_waiting_session_shows_its_reason_instead_of_the_bare_status() {
+          // Rung 0. `waitingFor` is chosen by Claude Code per dialog, so it
+          // names the specific thing the session is stuck on — nothing any
+          // lower rung can derive comes close, which is why it sits on top.
+          let d = TempDir::new("act-rung0");
+          d.write(&transcript_rel(), &format!("{META_LINE}\n"));
+
+          let mut r = ActivityReader::new(d.path().to_path_buf());
+          assert_eq!(r.read(&meta_waiting("input needed")).step, "input needed");
+          assert_eq!(
+              r.read(&meta_waiting("sandbox request")).step,
+              "sandbox request"
+          );
       }
 
       #[test]
@@ -1347,11 +1534,30 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
           }
       }
 
-      /// The fallback chain from spec §5. Rungs 1–3 arrive in Tasks 6 and 7.
+      /// The fallback chain from spec §5. This task builds the two ends of
+      /// it — rung 0 and rung 4 — and rungs 1–3 arrive in Tasks 6 and 7.
+      ///
+      /// Rung 0 is `waiting_for`: when the session file says Claude is
+      /// waiting on the user, Claude Code has already written the reason for
+      /// the specific dialog it is holding open, and no rung below can beat
+      /// it. A `Waiting` session with no reason recorded falls through like
+      /// any other status rather than showing an empty step.
+      ///
+      /// The rung-4 match is exhaustive over all four `DiskStatus` variants
+      /// on purpose, with no catch-all: when the whitelist grows a fifth
+      /// value, this must fail to compile rather than quietly print `Idle`.
       fn step(&self, meta: &SessionMeta) -> String {
+          if meta.status == DiskStatus::Waiting {
+              let reason = meta.waiting_for.as_deref().unwrap_or_default().trim();
+              if !reason.is_empty() {
+                  return reason.to_string();
+              }
+          }
           match meta.status {
               DiskStatus::Busy => "Busy".to_string(),
+              DiskStatus::Shell => "Shell".to_string(),
               DiskStatus::Idle => "Idle".to_string(),
+              DiskStatus::Waiting => "Waiting".to_string(),
           }
       }
 
@@ -1471,12 +1677,12 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
   cd /home/fxxx/projects/agent-fleet && cargo test -p agent-fleet activity::
   ```
 
-  Expected: `test result: ok. 8 passed; 0 failed`.
+  Expected: `test result: ok. 9 passed; 0 failed`.
 
 - [ ] **Step 5: Commit**
 
   ```bash
-  cd /home/fxxx/projects/agent-fleet && git add -A && git commit -m "phase-2: ActivityReader tails transcripts by byte offset, complete lines only"
+  cd /home/fxxx/projects/agent-fleet && git add -A && git commit -m "phase-2: ActivityReader tails transcripts by byte offset, plus step rungs 0 and 4"
   ```
 
 ---
@@ -1715,7 +1921,17 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
 
   ```rust
       /// The fallback chain from spec §5. Rung 1 arrives in Task 7.
+      ///
+      /// Rung 0 stays on top and now truncates like every other rung: the
+      /// reason is a string Claude Code chose, not one this reader bounded,
+      /// and a dialog's own wording can run past what the panel can show.
       fn step(&self, meta: &SessionMeta) -> String {
+          if meta.status == DiskStatus::Waiting {
+              let reason = meta.waiting_for.as_deref().unwrap_or_default().trim();
+              if !reason.is_empty() {
+                  return truncate_step(reason);
+              }
+          }
           if let Some(tool) = self.last_tool.get(&meta.session_id) {
               return tool.clone();
           }
@@ -1724,7 +1940,9 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
           }
           match meta.status {
               DiskStatus::Busy => "Busy".to_string(),
+              DiskStatus::Shell => "Shell".to_string(),
               DiskStatus::Idle => "Idle".to_string(),
+              DiskStatus::Waiting => "Waiting".to_string(),
           }
       }
   ```
@@ -1868,7 +2086,7 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
   cd /home/fxxx/projects/agent-fleet && cargo test -p agent-fleet activity::
   ```
 
-  Expected: `test result: ok. 16 passed; 0 failed`.
+  Expected: `test result: ok. 17 passed; 0 failed`.
 
 - [ ] **Step 5: Commit**
 
@@ -1878,7 +2096,7 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
 
 ---
 
-### Task 7: Step rung 1 — the in-progress task — and the full fallthrough
+### Task 7: Step rung 1 — the in-progress task — and the full five-rung chain
 
 **Files:**
 - Modify: `agent-fleet/src/activity.rs`
@@ -1927,6 +2145,29 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
                   tool_line("Edit", r#"{"file_path":"/home/fxxx/projects/claude-overlay/src/main.rs"}"#)
               ),
           );
+      }
+
+      #[test]
+      fn waiting_for_outranks_the_in_progress_task() {
+          // Rung 0 beats rung 1, which is the only pair in the chain where
+          // the winner is not simply the more recent fact. A session holding
+          // a permission dialog open still has an in-progress task and a last
+          // tool call, and both went stale the moment the dialog appeared:
+          // what the row has to say is what it is waiting for.
+          let d = TempDir::new("act-rung0-beats-rung1");
+          write_edit_transcript(&d);
+          d.write(&format!("tasks/{SID}/8.json"), REAL_TASK_IN_PROGRESS);
+
+          let mut r = ActivityReader::new(d.path().to_path_buf());
+
+          // Busy: rung 1 wins, because rung 0 has nothing to offer.
+          assert_eq!(
+              r.read(&meta(DiskStatus::Busy)).step,
+              "Transitioning to implementation planning"
+          );
+
+          // The same session and the same files, now holding a dialog open.
+          assert_eq!(r.read(&meta_waiting("input needed")).step, "input needed");
       }
 
       #[test]
@@ -2048,6 +2289,14 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
           // …and when that task completes, the chain falls back to rung 2.
           d.write(&format!("tasks/{SID}/8.json"), REAL_TASK_COMPLETED);
           assert_eq!(r.read(&m).step, "Bash: Run the suite");
+
+          // Rung 0: a dialog opens, and it outranks every rung below —
+          // including an in-progress task put back on disk underneath it.
+          d.write(&format!("tasks/{SID}/8.json"), REAL_TASK_IN_PROGRESS);
+          assert_eq!(
+              r.read(&meta_waiting("sandbox request")).step,
+              "sandbox request"
+          );
       }
 
       #[test]
@@ -2073,9 +2322,15 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
   cd /home/fxxx/projects/agent-fleet && cargo test -p agent-fleet activity::
   ```
 
-  Expected failure:
+  Expected failure — two of them, because rung 1 does not exist yet and the
+  rung-0-over-rung-1 test needs it to:
   ```
   ---- activity::tests::an_in_progress_task_outranks_the_transcript stdout ----
+  assertion `left == right` failed
+    left: "Edit: src/main.rs"
+   right: "Transitioning to implementation planning"
+
+  ---- activity::tests::waiting_for_outranks_the_in_progress_task stdout ----
   assertion `left == right` failed
     left: "Edit: src/main.rs"
    right: "Transitioning to implementation planning"
@@ -2086,8 +2341,33 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
   In `agent-fleet/src/activity.rs`, change `step` to take the tasks directory and try rung 1 first:
 
   ```rust
-      /// The fallback chain from spec §5, in priority order.
+      /// The fallback chain from spec §5, in priority order. First rung with
+      /// something to say wins; ties are impossible because each rung reads a
+      /// different source.
+      ///
+      /// 0. `waiting_for`, when the session file says `status == "waiting"`
+      /// 1. `activeForm` of the `in_progress` task in `tasks/<sid>/*.json`
+      /// 2. the last `tool_use` seen anywhere in the transcript
+      /// 3. the first non-blank line of the last assistant text
+      /// 4. the bare disk status
+      ///
+      /// Rung 0 sits above rung 1 because the two describe different things:
+      /// an in-progress task is what the session set out to do, while
+      /// `waiting_for` is what it is stuck on *right now*, written by Claude
+      /// Code for the specific dialog on screen. A blocked row reading
+      /// "Transitioning to implementation planning" tells you nothing about
+      /// the prompt that is actually holding it up.
+      ///
+      /// The rung-4 match stays exhaustive over all four `DiskStatus`
+      /// variants with no catch-all, so a fifth whitelisted value breaks the
+      /// build here rather than silently printing `Idle`.
       fn step(&self, meta: &SessionMeta, tasks_dir: &Path) -> String {
+          if meta.status == DiskStatus::Waiting {
+              let reason = meta.waiting_for.as_deref().unwrap_or_default().trim();
+              if !reason.is_empty() {
+                  return truncate_step(reason);
+              }
+          }
           if let Some(active) = in_progress_active_form(tasks_dir) {
               return truncate_step(&active);
           }
@@ -2099,7 +2379,9 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
           }
           match meta.status {
               DiskStatus::Busy => "Busy".to_string(),
+              DiskStatus::Shell => "Shell".to_string(),
               DiskStatus::Idle => "Idle".to_string(),
+              DiskStatus::Waiting => "Waiting".to_string(),
           }
       }
   ```
@@ -2175,12 +2457,12 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
   cd /home/fxxx/projects/agent-fleet && cargo test -p agent-fleet activity::
   ```
 
-  Expected: `test result: ok. 24 passed; 0 failed`.
+  Expected: `test result: ok. 26 passed; 0 failed`.
 
 - [ ] **Step 5: Commit**
 
   ```bash
-  cd /home/fxxx/projects/agent-fleet && git add -A && git commit -m "phase-2: step rung 1 - activeForm of the in_progress task, numerically ordered"
+  cd /home/fxxx/projects/agent-fleet && git add -A && git commit -m "phase-2: step rung 1 - activeForm of the in_progress task, under rung 0"
   ```
 
 ---
@@ -2246,8 +2528,11 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
           println!("    session   {}", meta.session_id.0);
           println!("    cwd       {}", meta.cwd.display());
           println!(
-              "    disk      {:?}  procStart {}  live {}",
-              meta.status, meta.proc_start, meta.live
+              "    disk      {:?}  waitingFor {}  procStart {}  live {}",
+              meta.status,
+              meta.waiting_for.as_deref().unwrap_or("-"),
+              meta.proc_start,
+              meta.live
           );
           println!(
               "    times     started {}  status {}  updated {}  activity {}",
@@ -2304,7 +2589,7 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
     claude-overlay-4f  pid 131419
       session   e5cc6d48-a8c9-4b17-b619-ef3065154ec3
       cwd       /home/fxxx/projects/claude-overlay
-      disk      Busy  procStart 9027978  live true
+      disk      Busy  waitingFor -  procStart 9027978  live true
       times     started 1784452867509  status 1784457059237  updated 1784457059237  activity 1784457927000
       step      Transitioning to implementation planning
       ancestors bash(131044) → konsole(131015) → systemd(2059)
@@ -2317,6 +2602,13 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
   3. **`ancestors` reads `bash(…) → konsole(…)`** — Phase 4's focus chain is built on exactly this.
   4. **`step` is a real activity string**, not `Busy`/`Idle`, for any session with an in-progress task or recent tool call. If every row shows the bare status, the transcript lookup is failing; check `ls ~/.claude/projects/*/` for the `<sessionId>.jsonl` you expect.
   5. **The second pass prints the same steps.** It reads only deltas, so identical output proves the offsets stuck and the memory maps work.
+  6. **All four disk statuses round-trip.** Cross-check the `disk` column against
+
+     ```bash
+     grep -o '"status":"[^"]*"\|"waitingFor":"[^"]*"' ~/.claude/sessions/*.json
+     ```
+
+     A `waiting` session must print `disk Waiting`, its `waitingFor` verbatim, and that same string as its `step` — rung 0 beating everything below it. A session sitting at a shell prompt must print `disk Shell`, **not** `Idle`; the fold to `Idle` is spec §5 rule 4's job in Phase 1, not this reader's. If you have no live example of either, open a permission prompt in one session and type `!` in another, then re-run. Any `agent-fleet: unknown session status …` line on stderr means the whitelist has drifted — record it before going further.
 
   Run it twice more while a session is actively working. The step should change between runs and the process should stay instant — no multi-megabyte re-reads.
 
@@ -2328,4 +2620,4 @@ Line `type` values observed: `assistant`, `user`, `attachment`, `file-history-de
 
   Phase 2 is done when `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` are both green and `dump-sessions` prints your real sessions with correct liveness, steps, and ancestor chains.
 
-  **Hand-off to Phase 3:** `discover(&dir, &tree)` → `Vec<SessionMeta>` and `ActivityReader::read(&meta)` → `Activity` are the two calls that assemble `Facts`. The mapping is direct: `SessionMeta.live → Facts.process_live`, `Activity.step → Facts.step`, `Activity.last_at → Facts.last_activity_at`, and `session_file_present` is simply "this session was in `discover`'s output this tick".
+  **Hand-off to Phase 3:** `discover(&dir, &tree)` → `Vec<SessionMeta>` and `ActivityReader::read(&meta)` → `Activity` are the two calls that assemble `Facts`. The mapping is direct: `SessionMeta.live → Facts.process_live`, `SessionMeta.status → Facts.disk_status` (all four variants, unmodified — the `Shell → Idle` fold is spec §5 rule 4's job in `fleet-core`, not this reader's), `SessionMeta.waiting_for → Facts.waiting_for`, `Activity.step → Facts.step`, `Activity.last_at → Facts.last_activity_at`, and `session_file_present` is simply "this session was in `discover`'s output this tick".

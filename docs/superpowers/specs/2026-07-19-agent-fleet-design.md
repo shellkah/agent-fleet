@@ -27,7 +27,6 @@ cursor there. No hunting through tabs.
 - Distinguish `Busy` / `Idle` / `Done` / `Blocked` / `Stalled` / `Failed`
 - Escalating alerts: panel highlight first, desktop notification if unacknowledged
 - Click a row to focus the owning terminal window and select the exact tab
-- Optional hook installation for precise `Blocked` / `Done` events
 
 **Out of scope for v1** (designed for, not built):
 
@@ -36,12 +35,35 @@ cursor there. No hunting through tabs.
 - Wayland
 - Subagent and workflow nesting in the panel
 - Sending messages back into sessions over the session UDS
+- **Claude Code hook installation** — cut; see below
 
-The last item deserves a note. Claude Code sessions expose a Unix domain socket
+The UDS exclusion deserves a note. Claude Code sessions expose a Unix domain socket
 that accepts `{type: "user", message: {...}}` payloads, and the panel already knows
 every session — so "reply from the panel" is within reach. It is deliberately
 excluded: it turns a monitor into a controller, which is a different product with a
 different risk profile. Worth its own spec if wanted later.
+
+### Why hooks were cut
+
+An earlier revision installed `Notification` and `Stop` hooks into the user's
+`settings.json`, feeding events to the panel through an append-only file. That
+existed to detect `Blocked`, which the spec wrongly believed was undetectable from
+the filesystem (§3). Once `status == "waiting"` was found, the layer bought exactly
+two things: `Done` confirmed one tick earlier, and Claude Code's own 60-second idle
+prompt, which no file expresses. Neither justified its cost:
+
+- It was the **only** component that wrote to `~/.claude`, so removing it makes
+  `agent-fleet` unconditionally read-only against another program's state — a much
+  easier property to guarantee than "writes carefully, atomically, idempotently".
+- It coupled us to the hook payload schema across Claude Code versions, on top of
+  the session-file coupling we already cannot avoid.
+- It only affected sessions started *after* installation, so the panel's behaviour
+  depended on invisible per-session history.
+
+The core keeps no trace: `HookEvent`, `hook_events`, and the transition rule that
+consumed them are all gone. Reinstating hooks
+later is roughly fifteen lines plus an installer — cheap enough that carrying dead
+plumbing for it now would be pure speculative generality.
 
 ## 3. Platform baseline
 
@@ -59,7 +81,7 @@ before this design was written. They are the load-bearing assumptions.
 | Assumption | Verification |
 |---|---|
 | Sessions are enumerable | `~/.claude/sessions/<pid>.json`, one per live session |
-| Session state is readable | `status` field, values `busy`, `idle`, **and `waiting`** |
+| Session state is readable | `status` field, whitelisted to `busy`, `shell`, `idle`, `waiting` |
 | A blocked session is directly identifiable | `status == "waiting"`, with `waitingFor` naming the reason |
 | Current step is readable | `~/.claude/tasks/<sessionId>/<n>.json`, `activeForm` of the `in_progress` task |
 | Tool activity is readable | `~/.claude/projects/<enc-cwd>/<sessionId>.jsonl` |
@@ -69,7 +91,7 @@ before this design was written. They are the load-bearing assumptions.
 | Tab-to-shell mapping is exact | `org.kde.konsole.Session.processId()` |
 | One window per Konsole process | All three running instances report exactly 1 window |
 
-#### Correction: `status` is three-valued, and `Blocked` needs no hooks
+#### Correction: `status` is four-valued, and `Blocked` needs no hooks
 
 An earlier draft of this spec recorded "only `busy`/`idle` are ever written" as a
 verified finding. **That was wrong**, and it was wrong in the direction that matters:
@@ -94,10 +116,23 @@ function gNb(e) {
 }
 ```
 
-So `status` is `waiting | busy | idle`, and `waitingFor` carries a human-readable
-reason: one of `"sandbox request"`, `"input needed"`, `"dialog open"`,
-`"worker request"`, or an arbitrary string supplied by whichever dialog is open —
-which is where a tool-permission prompt surfaces.
+And the value is validated against an explicit whitelist before it is written:
+
+```js
+lGg = ["busy", "shell", "idle", "waiting"];
+function cGg(e) { return lGg.includes(e) ? e : undefined; }
+```
+
+**That whitelist is the authoritative domain: four values, no more.** `waitingFor`
+carries a human-readable reason — one of `"sandbox request"`, `"input needed"`,
+`"dialog open"`, `"worker request"`, or an arbitrary string supplied by whichever
+dialog is open, which is where a tool-permission prompt surfaces.
+
+The fourth value, `shell`, was missed *twice* by sampling live files — the first
+sweep saw only `busy`/`idle`, the second added `waiting`, and `shell` appeared only
+when a session happened to be in shell mode. It is listed here because the
+whitelist was finally read directly, which is the only method that terminates.
+`shell` needs its own handling and is not merely cosmetic — see §5 rule 4.
 
 Two consequences, both improvements:
 
@@ -107,9 +142,8 @@ Two consequences, both improvements:
    anything a hook payload would have given us, because it names the specific
    reason rather than just signalling that *something* needs attention.
 
-This demotes hooks from load-bearing to a refinement (see §4). It also means the
-file-watching base layer alone delivers all six states, which was not true when the
-detection approach was chosen.
+This is what let the hook layer be cut entirely (§2): file-watching alone delivers
+all six states, which was not true when the detection approach was chosen.
 
 This correction is exactly the risk in §12 row 1 materialising during design rather
 than in production, and it is the reason the replay test exists.
@@ -149,27 +183,14 @@ A single Rust binary. An inotify watcher thread feeds change events to the main
 thread, which folds them through a pure state core and renders with egui.
 
 ```
-  Notification hook ──┐
-  Stop hook ──────────┴─▶ events.jsonl ─┐
-                                        ├─▶ watch ─▶ core ─▶ ui
-  ~/.claude/sessions/*.json ────────────┤
-  ~/.claude/tasks/<sid>/*.json ─────────┤
-  ~/.claude/projects/**/*.jsonl ────────┘
+  ~/.claude/sessions/*.json ─────┐
+  ~/.claude/tasks/<sid>/*.json ──┼─▶ watch ─▶ core ─▶ ui
+  ~/.claude/projects/**/*.jsonl ─┘
 ```
 
-Hooks reach the running overlay by appending a JSON line to
-`~/.local/state/agent-fleet/events.jsonl`, which the same watcher tails. No socket
-server, no port, no handshake. Events queue on disk if the overlay is down, the
-whole hook path is debuggable with `tail -f`, and hook input arrives through the
-same code path as every other input.
-
-**Hooks are a refinement, not a mechanism.** They were specified when `Blocked`
-appeared undetectable from files; the `waiting` correction in §3 removes that
-justification entirely. What remains is narrow — the `Stop` hook confirms `Done` one
-tick before the `busy → idle` transition infers it, and the `Notification` hook also
-fires on Claude Code's own 60-second idle prompt, which no file expresses. Neither
-is load-bearing. **A build with the hook layer omitted delivers all six states.**
-Sequence it as optional polish, or drop it and lose nothing but a tick of latency.
+Three inputs, one direction, no writes. Everything the panel knows it learned by
+reading files another program already maintains, which is what lets `agent-fleet`
+be unconditionally read-only against `~/.claude` (§10).
 
 ### Layering
 
@@ -235,13 +256,12 @@ struct Facts {
     session_id: Uuid,
     cwd: PathBuf,
     name: String,
-    disk_status: DiskStatus,        // Busy | Idle | Waiting
+    disk_status: DiskStatus,        // Busy | Shell | Idle | Waiting
     waiting_for: Option<String>,    // the reason, when disk_status == Waiting
     status_updated_at: Timestamp,
     session_file_present: bool,
     process_live: bool,             // pid alive AND procStart matches
     last_activity_at: Timestamp,    // newest mtime across transcript + tasks
-    hook_events: Vec<HookEvent>,    // arrived since last tick
     tab_focused: bool,
 }
 ```
@@ -253,27 +273,27 @@ Evaluated in priority order; first match wins.
 1. `!session_file_present` → drop from roster (clean exit)
 2. `!process_live` → `Failed`
 3. `disk_status == Waiting` → `Blocked`, with `waiting_for` as the step text
-4. `hook_events` non-empty → the **chronologically last** event decides:
-   `Notification → Blocked`, `Stop → Done`
+4. `disk_status == Shell` → `Idle`, **never `Done`**
 5. `disk_status == Busy` and `now - last_activity_at > stall_after` → `Stalled`
 6. `disk_status == Busy` → `Busy`
 7. `disk_status == Idle` and acknowledged → `Idle`
 8. `disk_status == Idle` → `Done`
 
-Rule 3 outranks rule 4 because the session file describes the session's state *now*,
-while a hook event describes something that happened at some point since the last
-tick. When they disagree, the file wins.
+Rule 4 exists to prevent a false alert. `shell` means the user has dropped that
+session to a shell — they are sitting *in* it. Folding `shell` into `Idle` and
+letting it fall through to rule 8 would raise `Done`, and amber, and a notification
+thirty seconds later, every single time anyone types `!` in any session. Rule 4
+short-circuits to `Idle` so a session you are personally using never asks for your
+attention.
 
-Rule 3 is also what makes `Blocked` *stable*. Were `Blocked` reachable only through
-rule 4, it would survive exactly one tick — hook events drain each tick, and a
-blocked session still reads `busy` on disk, so the next tick would fall through to
+Every rule reads from the session file, so the whole machine is a pure function of
+what is on disk plus elapsed time. There is no event stream to be out of sync with.
+
+Rule 3 is what makes `Blocked` *stable*. An earlier revision reached `Blocked` only
+through hook events, where it survived exactly one tick — events drain each tick and
+a blocked session still reads `busy` on disk, so the next tick fell through to
 `Stalled`. Keying it to `waiting` instead means the state persists for exactly as
 long as Claude is actually waiting on you.
-
-Rule 4 resolves by recency rather than by event type. Several hooks can land inside
-one tick — a `Notification` followed by a `Stop` is ordinary when the user answers a
-prompt quickly — and type-priority would leave such a session showing `Blocked`
-after it had already finished.
 
 ### Cold start
 
@@ -329,14 +349,14 @@ A fallback chain, because not every session uses task lists:
 |---|---|---|
 | `core::state` | Facts → state + transition events | nothing (pure) |
 | `core::alert` | Escalation timers, ack tracking | nothing (pure) |
-| `watch` | inotify over the four sources, debounced | `notify` |
+| `watch` | inotify over the three sources, debounced | `notify` |
 | `discovery` | Enumerate sessions, liveness-check | fs, `ProcessTree` |
 | `activity` | Resolve current step, incremental tail | fs |
 | `focus` | `Focuser` trait and implementations | DBus, X11 |
 | `notify_out` | `Notifier` trait, desktop notifications | `notify-rust` |
 | `ui` | egui panel, click routing | `eframe` |
 | `config` | TOML load and defaults | `serde` |
-| `cli` | `install-hooks`, `uninstall-hooks`, `focus` | — |
+| `cli` | `watch`, `focus`, `record`, `panel` | — |
 
 ### Correctness details
 
@@ -443,20 +463,16 @@ spectator to the user's real work.
 | DBus unavailable, or non-Konsole terminal | Fall through the `Focuser` chain |
 | `~/.claude` schema drift | Ignore unknown fields; missing fields degrade fidelity |
 | Transcript rotated or shrunk | Reset byte offset to 0 |
-| Hook event file grows unbounded | Truncate on read once fully consumed |
+`agent-fleet` is **read-only on `~/.claude`, without exception.** It writes only to
+`~/.config/agent-fleet/`. There is no code path that opens anything under
+`~/.claude` for writing, and that is worth preserving as an invariant rather than a
+habit: the panel observes another program's live state, and a monitor that can
+corrupt what it monitors is a bad trade at any level of care.
 
-`agent-fleet` is **read-only** on `~/.claude`. It writes only to
-`~/.local/state/agent-fleet/` and `~/.config/agent-fleet/`.
-
-The single exception is `install-hooks`, which modifies `~/.claude/settings.json`.
-That command must:
-
-- Back up the existing file before writing
-- Append hook entries only when not already present, so it is safely re-runnable
-- Write atomically via temp-file-and-rename
-- Preserve all unrelated keys byte-for-byte where possible
-
-`uninstall-hooks` removes only the entries `install-hooks` added.
+This became true when hooks were cut (§2). The hook installer was the only writer,
+and "writes to the user's settings.json atomically, idempotently, reversibly, and
+preserving every unrelated key" is a property that needs continuous defending.
+"Never opens the directory for writing" defends itself.
 
 ## 11. Testing strategy
 
@@ -479,17 +495,17 @@ including deliberately malformed and truncated files.
 **`focus`** by hand via the CLI subcommand. A window manager cannot be meaningfully
 driven in CI.
 
-**`install-hooks`** against copies of real `settings.json` files, asserting
-idempotency and that no unrelated key is lost.
+**No installer tests**, because there is no installer — `agent-fleet` never writes
+to `~/.claude` (§10). The test that replaces them is a grep in CI asserting no write
+call targets that directory.
 
 ## 12. Risks
 
 | Risk | Severity | Mitigation |
 |---|---|---|
 | `~/.claude` layout changes across Claude Code versions | High | Tolerant parsing, replay fixtures as the regression check, fidelity degrades rather than crashing |
-| Hook payload schema changes | Medium | Hooks are opt-in; file-watching remains the base layer and keeps working |
 | `busy → idle` does not mean what we assume | Medium | The replay test exists specifically to falsify this before it ships |
-| Stall threshold produces false positives on long tool calls | Low | Configurable; `Stalled` is amber not red, and hooks make it moot once installed |
+| Stall threshold produces false positives on long tool calls | Low | Configurable; `Stalled` is amber not red, and a genuinely blocked session reports `waiting` instead |
 
 The first row is the structural risk of the whole project: `agent-fleet` reads files
 that are an implementation detail of another program and carry no compatibility
@@ -502,9 +518,10 @@ top of it. It was wrong (§3). The error survived a spec self-review and was cau
 only when three independent readers checked the claim against live session files
 rather than against the spec. Two lessons are now baked into the plan:
 
-- **A field's observed values are not its domain.** Every value seen at the time was
-  `busy` or `idle`; none of the four sessions happened to be blocked. Enumerating a
-  domain requires reading the writer, not sampling the output.
+- **A field's observed values are not its domain.** Sampling missed `waiting` on the
+  first pass and `shell` on the second — each time, no live session happened to be
+  in that state. Only reading the writer's own whitelist (`lGg`) terminated the
+  question. Enumerating a domain requires reading the writer, never the output.
 - **Unknown enum values must be loud.** Readers tolerate unknown `status` values
   without crashing, *and* surface them — a drift canary in the replay test fails on
   any value outside the known set, so the next time this happens it is a red test
