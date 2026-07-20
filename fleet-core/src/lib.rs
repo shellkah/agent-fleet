@@ -11,4 +11,4 @@
 
 pub mod state;
 
-pub use state::{DiskStatus, Millis, SessionId};
+pub use state::{DiskStatus, Millis, SessionId, SessionState};

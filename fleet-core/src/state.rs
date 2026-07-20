@@ -51,6 +51,50 @@ pub enum DiskStatus {
     Waiting,
 }
 
+/// What the panel shows. `Idle` and `Done` are deliberately distinct: a session
+/// that finished three hours ago and one that finished eight seconds ago both
+/// read `"idle"` on disk, and only one of them wants you. Without the split the
+/// panel becomes a permanent wall of amber and stops carrying information.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SessionState {
+    /// Working, transcript growing.
+    Busy,
+    /// Finished, and the user has seen it.
+    Idle,
+    /// Finished, unacknowledged. Amber.
+    Done,
+    /// Waiting on a permission prompt or an answer. Red.
+    Blocked,
+    /// Claims to be busy but has been silent past `stall_after`. Amber.
+    Stalled,
+    /// Process dead, or the last turn errored. Red.
+    Failed,
+}
+
+impl SessionState {
+    /// The four states that highlight a row and run the escalation ladder.
+    pub fn needs_attention(self) -> bool {
+        matches!(
+            self,
+            SessionState::Done
+                | SessionState::Blocked
+                | SessionState::Stalled
+                | SessionState::Failed
+        )
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SessionState::Busy => "Busy",
+            SessionState::Idle => "Idle",
+            SessionState::Done => "Done",
+            SessionState::Blocked => "Blocked",
+            SessionState::Stalled => "Stalled",
+            SessionState::Failed => "Failed",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,5 +144,48 @@ mod tests {
     fn millis_is_wide_enough_for_wall_clock_timestamps() {
         let now: Millis = 1_784_453_115_035;
         assert!(now > u64::from(u32::MAX), "u32 milliseconds would have wrapped in 1970");
+    }
+
+    #[test]
+    fn exactly_four_of_the_six_states_need_attention() {
+        assert!(!SessionState::Busy.needs_attention(), "working is not a request");
+        assert!(!SessionState::Idle.needs_attention(), "finished and acknowledged is quiet");
+        assert!(SessionState::Done.needs_attention());
+        assert!(SessionState::Blocked.needs_attention());
+        assert!(SessionState::Stalled.needs_attention());
+        assert!(SessionState::Failed.needs_attention());
+    }
+
+    #[test]
+    fn labels_match_the_design_table_verbatim() {
+        let all = [
+            SessionState::Busy,
+            SessionState::Idle,
+            SessionState::Done,
+            SessionState::Blocked,
+            SessionState::Stalled,
+            SessionState::Failed,
+        ];
+        assert_eq!(
+            all.map(SessionState::label),
+            ["Busy", "Idle", "Done", "Blocked", "Stalled", "Failed"]
+        );
+    }
+
+    #[test]
+    fn the_six_states_are_all_distinct() {
+        let all = [
+            SessionState::Busy,
+            SessionState::Idle,
+            SessionState::Done,
+            SessionState::Blocked,
+            SessionState::Stalled,
+            SessionState::Failed,
+        ];
+        for (i, a) in all.iter().enumerate() {
+            for (j, b) in all.iter().enumerate() {
+                assert_eq!(i == j, a == b, "{} vs {}", a.label(), b.label());
+            }
+        }
     }
 }
