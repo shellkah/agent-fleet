@@ -10,10 +10,12 @@
 //! whole of serde's job here. Nothing in the core ever serializes itself.
 
 pub mod alert;
+mod roster;
 pub mod state;
 
 #[cfg(test)]
 pub(crate) mod testkit;
 
 pub use alert::{Effect, escalate};
+pub use roster::{Roster, Row};
 pub use state::{DiskStatus, Facts, Millis, SessionId, SessionState, Thresholds, Tracked, derive};
