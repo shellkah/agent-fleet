@@ -1,5 +1,6 @@
 //! Process-tree access. `/proc` on Linux, a deterministic fake in tests.
 
+#[cfg(test)]
 use std::collections::HashMap;
 
 /// Everything the rest of the program needs to know about OS processes.
