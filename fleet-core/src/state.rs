@@ -445,4 +445,129 @@ mod tests {
         prev.acked_gen = Some(1);
         assert_eq!(classify(Some(&prev), &f, &th(), 900_000), Some(SessionState::Failed));
     }
+
+    #[test]
+    fn rule_5_busy_and_silent_past_the_threshold_is_stalled() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Busy;
+        f.last_activity_at = 0;
+        assert_eq!(classify(None, &f, &th(), 180_001), Some(SessionState::Stalled));
+    }
+
+    #[test]
+    fn rule_5_is_strictly_greater_than_so_the_boundary_itself_is_still_busy() {
+        let mut f = facts();
+        f.last_activity_at = 0;
+        assert_eq!(classify(None, &f, &th(), 180_000), Some(SessionState::Busy));
+        assert_eq!(classify(None, &f, &th(), 179_999), Some(SessionState::Busy));
+    }
+
+    #[test]
+    fn rule_5_respects_a_configured_threshold_rather_than_a_hardcoded_one() {
+        let mut f = facts();
+        f.last_activity_at = 0;
+        let quick = Thresholds { stall_after: 5_000, ..Thresholds::default() };
+        assert_eq!(classify(None, &f, &quick, 5_001), Some(SessionState::Stalled));
+        assert_eq!(classify(None, &f, &quick, 5_000), Some(SessionState::Busy));
+    }
+
+    #[test]
+    fn rule_5_never_manufactures_a_stall_when_our_clock_runs_behind() {
+        // Wall-clock skew between us and whoever wrote the transcript must not
+        // turn into a phantom alert, so the subtraction saturates.
+        let mut f = facts();
+        f.last_activity_at = 900_000;
+        assert_eq!(classify(None, &f, &th(), 1_000), Some(SessionState::Busy));
+    }
+
+    #[test]
+    fn rule_5_only_applies_to_busy_sessions() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Idle;
+        f.last_activity_at = 0;
+        let mut prev = tracked(SessionState::Idle, 1, 0);
+        prev.acked_gen = Some(1);
+        assert_eq!(
+            classify(Some(&prev), &f, &th(), 900_000),
+            Some(SessionState::Idle),
+            "an idle session is not stalled, it is finished"
+        );
+    }
+
+    #[test]
+    fn rule_6_busy_with_recent_activity_is_just_busy() {
+        let mut f = facts();
+        f.last_activity_at = 9_000;
+        assert_eq!(classify(None, &f, &th(), 10_000), Some(SessionState::Busy));
+    }
+
+    #[test]
+    fn rule_7_idle_after_an_acknowledged_finish_is_idle() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Idle;
+        let mut prev = tracked(SessionState::Done, 1, 5_000);
+        prev.acked_gen = Some(1);
+        assert_eq!(classify(Some(&prev), &f, &th(), 10_000), Some(SessionState::Idle));
+    }
+
+    #[test]
+    fn rule_7_keeps_a_settled_session_idle_tick_after_tick() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Idle;
+        let mut prev = tracked(SessionState::Idle, 1, 5_000);
+        prev.acked_gen = Some(1);
+        assert_eq!(classify(Some(&prev), &f, &th(), 9_999_000), Some(SessionState::Idle));
+    }
+
+    #[test]
+    fn rule_8_idle_without_an_ack_is_done() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Idle;
+        let prev = tracked(SessionState::Done, 1, 5_000); // acked_gen is None
+        assert_eq!(classify(Some(&prev), &f, &th(), 10_000), Some(SessionState::Done));
+    }
+
+    #[test]
+    fn rule_8_a_stale_ack_does_not_count() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Idle;
+        let mut prev = tracked(SessionState::Done, 4, 5_000);
+        prev.acked_gen = Some(3);
+        assert_eq!(classify(Some(&prev), &f, &th(), 10_000), Some(SessionState::Done));
+    }
+
+    #[test]
+    fn rule_8_a_finished_turn_is_done_even_when_the_previous_alert_was_acked() {
+        // The session was acked, then went Busy, and has now finished again.
+        // Carrying the old ack across the Busy tick would silence every
+        // subsequent turn for the rest of the session's life.
+        let mut f = facts();
+        f.disk_status = DiskStatus::Idle;
+        let mut prev = tracked(SessionState::Busy, 1, 5_000);
+        prev.acked_gen = Some(1);
+        assert_eq!(classify(Some(&prev), &f, &th(), 10_000), Some(SessionState::Done));
+    }
+
+    #[test]
+    fn rule_8_an_answered_prompt_that_settles_straight_to_idle_is_done() {
+        // Blocked -> idle-on-disk with no Busy tick in between: the turn
+        // completed inside one tick, and a completed turn wants you.
+        let mut f = facts();
+        f.disk_status = DiskStatus::Idle;
+        let mut prev = tracked(SessionState::Blocked, 2, 5_000);
+        prev.acked_gen = Some(2);
+        assert_eq!(classify(Some(&prev), &f, &th(), 10_000), Some(SessionState::Done));
+    }
+
+    #[test]
+    fn rule_8_a_session_first_seen_already_idle_is_done() {
+        // Deliberate, and worth knowing about: with no history we cannot tell a
+        // session that finished two seconds ago from one that finished
+        // yesterday, and rule 7 requires an acknowledgment we do not have. If
+        // the cold-start amber wall proves annoying, the fix belongs in Phase
+        // 3's Roster as a first-tick ack sweep, not in this rule.
+        let mut f = facts();
+        f.disk_status = DiskStatus::Idle;
+        assert_eq!(classify(None, &f, &th(), 10_000), Some(SessionState::Done));
+    }
 }
