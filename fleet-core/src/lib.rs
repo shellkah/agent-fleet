@@ -14,4 +14,4 @@ pub mod state;
 #[cfg(test)]
 pub(crate) mod testkit;
 
-pub use state::{DiskStatus, Facts, Millis, SessionId, SessionState, Thresholds, Tracked};
+pub use state::{derive, DiskStatus, Facts, Millis, SessionId, SessionState, Thresholds, Tracked};

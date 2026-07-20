@@ -187,7 +187,6 @@ impl Tracked {
 ///
 /// The gap between rule 2 and rule 5 is where rules 3 and 4 belong; Task 6
 /// fills in `Waiting -> Blocked` and Task 6b fills in `Shell -> Idle`.
-#[allow(dead_code)]
 fn classify(
     prev: Option<&Tracked>,
     facts: &Facts,
@@ -253,10 +252,123 @@ fn classify(
     Some(SessionState::Done)
 }
 
+/// Fold one tick of facts into the tracked record.
+///
+/// Returns `None` when the session should be dropped from the roster — rule 1,
+/// the session file is gone, which is what a clean exit looks like from here.
+///
+/// `attention_gen` is bumped on entering an attention state from a calm one and
+/// on moving between two *different* attention states. The second half is not
+/// an embellishment: without it a `Done -> Blocked` transition would inherit
+/// the `Done`'s acknowledgment, and a permission prompt would sit silently
+/// forever behind an ack the user gave for something else.
+pub fn derive(
+    prev: Option<&Tracked>,
+    facts: &Facts,
+    th: &Thresholds,
+    now: Millis,
+) -> Option<Tracked> {
+    let state = classify(prev, facts, th, now)?;
+
+    let Some(prev) = prev else {
+        // First sight. `Facts` carries no session start time, so `started_at`
+        // is when we first saw it, and a session that is already asking for
+        // something opens at generation 1.
+        let mut fresh = Tracked {
+            state,
+            attention_gen: u64::from(state.needs_attention()),
+            acked_gen: None,
+            entered_at: now,
+            notified_at: None,
+            renotified: false,
+            started_at: now,
+        };
+        if facts.tab_focused {
+            fresh.acked_gen = Some(fresh.attention_gen);
+        }
+        return Some(fresh);
+    };
+
+    let mut next = prev.clone();
+    next.state = state;
+
+    if prev.state != state {
+        next.entered_at = now;
+        next.notified_at = None;
+        next.renotified = false;
+
+        if state.needs_attention() {
+            // Entering attention from a calm state, or moving between two
+            // different attention states — a new episode either way.
+            next.attention_gen = prev.attention_gen + 1;
+        } else if prev.state.needs_attention() {
+            // It left the attention state under its own steam, which the
+            // design counts as an acknowledgment.
+            next.acked_gen = Some(next.attention_gen);
+        }
+    }
+
+    // Looking straight at the tab acknowledges whatever it is currently
+    // asking for, including an episode that opened this very tick.
+    if facts.tab_focused {
+        next.acked_gen = Some(next.attention_gen);
+    }
+
+    Some(next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testkit::{facts, th, tracked};
+
+    #[test]
+    fn derive_drops_the_session_when_the_file_is_gone() {
+        let mut f = facts();
+        f.session_file_present = false;
+        f.process_live = false;
+        assert!(derive(None, &f, &th(), 10_000).is_none());
+
+        let prev = tracked(SessionState::Busy, 0, 0);
+        assert!(derive(Some(&prev), &f, &th(), 10_000).is_none());
+    }
+
+    #[test]
+    fn a_first_sight_calm_session_starts_at_generation_zero() {
+        let t = derive(None, &facts(), &th(), 10_000).expect("a live session is tracked");
+        assert_eq!(t.state, SessionState::Busy);
+        assert_eq!(t.attention_gen, 0, "it has never wanted anything yet");
+        assert_eq!(t.acked_gen, None);
+        assert_eq!(t.entered_at, 10_000);
+        assert_eq!(t.started_at, 10_000);
+        assert_eq!(t.notified_at, None);
+        assert!(!t.renotified);
+        assert!(!t.show_alert());
+    }
+
+    #[test]
+    fn a_first_sight_attention_session_starts_at_generation_one_unacknowledged() {
+        let mut f = facts();
+        f.process_live = false;
+        let t = derive(None, &f, &th(), 10_000).expect("a failed session stays on the roster");
+        assert_eq!(t.state, SessionState::Failed);
+        assert_eq!(t.attention_gen, 1, "generation 0 means no episode has ever happened");
+        assert_eq!(t.acked_gen, None);
+        assert!(t.show_alert());
+    }
+
+    #[test]
+    fn started_at_is_first_sight_and_survives_every_transition() {
+        let t0 = derive(None, &facts(), &th(), 1_000).unwrap();
+        let mut idle = facts();
+        idle.disk_status = DiskStatus::Idle;
+        let t1 = derive(Some(&t0), &idle, &th(), 2_000).unwrap();
+        let t2 = derive(Some(&t1), &facts(), &th(), 3_000).unwrap();
+        assert_eq!(t0.started_at, 1_000);
+        assert_eq!(t1.started_at, 1_000);
+        assert_eq!(t2.started_at, 1_000);
+        assert_eq!(t2.entered_at, 3_000, "entered_at tracks the state, started_at does not");
+    }
 
     #[test]
     fn session_id_is_a_transparent_string_newtype() {
