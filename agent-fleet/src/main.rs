@@ -6,6 +6,7 @@ use fleet_core::{Effect, Millis, Row, SessionId, SessionState};
 
 use agent_fleet::app::App;
 use agent_fleet::config::Config;
+use agent_fleet::record::Recorder;
 use agent_fleet::watch::Watcher;
 
 /// How long a tick waits for filesystem activity before running anyway.
@@ -23,6 +24,8 @@ const TICK_TIMEOUT: Duration = Duration::from_secs(1);
 pub enum Command {
     /// Print every session state transition to stdout. Ctrl-C to stop.
     Watch,
+    /// Record a replay fixture from the live sessions to `out` for `seconds`.
+    Record { out: PathBuf, seconds: u64 },
     Help,
 }
 
@@ -40,9 +43,33 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Invocation,
     let cmd = match rest.first().map(String::as_str) {
         None | Some("watch") => Command::Watch,
         Some("-h") | Some("--help") | Some("help") => Command::Help,
+        Some("record") => parse_record(&rest[1..])?,
         Some(other) => return Err(format!("unknown subcommand: {other}")),
     };
     Ok(Invocation { cmd })
+}
+
+fn parse_record(args: &[String]) -> Result<Command, String> {
+    let mut out = PathBuf::from("fixture.json");
+    let mut seconds: u64 = 120;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| "record: --out needs a value".to_string())?;
+                out = PathBuf::from(v);
+            }
+            "--seconds" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| "record: --seconds needs a value".to_string())?;
+                seconds = v.parse::<u64>().map_err(|_| format!("record: invalid --seconds value: {v}"))?;
+            }
+            other => return Err(format!("record: unknown argument: {other}")),
+        }
+        i += 1;
+    }
+    Ok(Command::Record { out, seconds })
 }
 
 const USAGE: &str = "\
@@ -53,6 +80,7 @@ USAGE:
 
 SUBCOMMANDS:
     watch    Print every session state transition to stdout (default)
+    record   Record a replay fixture (--out <file> --seconds <n>)
     help     Show this message
 ";
 
@@ -65,6 +93,7 @@ fn main() -> anyhow::Result<()> {
 
     match parse_args(std::env::args().skip(1)) {
         Ok(Invocation { cmd: Command::Watch }) => watch(),
+        Ok(Invocation { cmd: Command::Record { out, seconds } }) => record(out, seconds),
         Ok(Invocation { cmd: Command::Help }) => {
             print!("{USAGE}");
             Ok(())
@@ -136,6 +165,49 @@ fn watch() -> anyhow::Result<()> {
 
         prev = rows.iter().map(|r| (r.session_id.clone(), r.state)).collect();
     }
+}
+
+fn record(out: PathBuf, seconds: u64) -> anyhow::Result<()> {
+    let cfg = Config::load();
+    let th = cfg.thresholds();
+    let claude = claude_dir();
+
+    // One path in and nothing created: `record` is exactly as read-only as
+    // `watch` is. There is no state directory to point it at.
+    let watcher = Watcher::new(&claude)?;
+    let mut app = App::new(claude.clone(), th);
+    let mut rec = Recorder::new(
+        claude,
+        format!("agent-fleet record, {seconds}s, captured {}", now_ms()),
+    );
+
+    println!("recording to {} for {seconds}s  (Ctrl-C is safe: each frame is flushed)", out.display());
+
+    let deadline = now_ms() + seconds * 1_000;
+    while now_ms() < deadline {
+        watcher.wait(TICK_TIMEOUT);
+        let now = now_ms();
+
+        let facts = app.assemble(None);
+        if rec.observe(now, &facts) {
+            rec.save(&out)?;
+            println!(
+                "{}  frame {:>3}  ({} sessions)",
+                fmt_hms(now),
+                rec.frame_count(),
+                facts.len()
+            );
+        }
+
+        // Keep the roster warm so escalation and ack state evolve exactly as
+        // they would during a real `watch` run.
+        let _ = app.roster.tick(&facts, &th, now);
+    }
+
+    rec.save(&out)?;
+    println!("wrote {} ({} frames)", out.display(), rec.frame_count());
+    println!("Trim it by hand into a minimal timeline before checking it in.");
+    Ok(())
 }
 
 /// Pure, so the output format is testable without a filesystem or a clock.
@@ -281,5 +353,52 @@ mod tests {
         let mut sorted = out.clone();
         sorted.sort();
         assert_eq!(out, sorted, "HashMap order must not leak into stdout");
+    }
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_args_defaults_to_watch() {
+        assert_eq!(parse_args(args(&[])).unwrap().cmd, Command::Watch);
+        assert_eq!(parse_args(args(&["watch"])).unwrap().cmd, Command::Watch);
+    }
+
+    #[test]
+    fn parse_args_recognises_every_help_spelling() {
+        assert_eq!(parse_args(args(&["help"])).unwrap().cmd, Command::Help);
+        assert_eq!(parse_args(args(&["-h"])).unwrap().cmd, Command::Help);
+        assert_eq!(parse_args(args(&["--help"])).unwrap().cmd, Command::Help);
+    }
+
+    #[test]
+    fn parse_args_rejects_an_unknown_subcommand() {
+        assert!(parse_args(args(&["bogus"])).is_err());
+    }
+
+    #[test]
+    fn parse_args_record_applies_defaults() {
+        let cmd = parse_args(args(&["record"])).unwrap().cmd;
+        assert_eq!(
+            cmd,
+            Command::Record { out: PathBuf::from("fixture.json"), seconds: 120 }
+        );
+    }
+
+    #[test]
+    fn parse_args_record_parses_both_flags() {
+        let cmd = parse_args(args(&["record", "--out", "/tmp/x.json", "--seconds", "60"]))
+            .unwrap()
+            .cmd;
+        assert_eq!(
+            cmd,
+            Command::Record { out: PathBuf::from("/tmp/x.json"), seconds: 60 }
+        );
+    }
+
+    #[test]
+    fn parse_args_record_rejects_a_malformed_seconds_value() {
+        assert!(parse_args(args(&["record", "--seconds", "abc"])).is_err());
     }
 }

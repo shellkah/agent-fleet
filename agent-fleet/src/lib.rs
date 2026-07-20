@@ -12,6 +12,7 @@ pub mod dump;
 pub mod watch;
 pub mod focus;
 pub mod app;
+pub mod record;
 #[cfg(test)]
 mod testutil;
 #[cfg(test)]
