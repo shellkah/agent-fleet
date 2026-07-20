@@ -1,0 +1,8 @@
+[package]
+name = "fleet-core"
+version.workspace = true
+edition.workspace = true
+description = "Pure, I/O-free attention model for agent-fleet."
+
+[dependencies]
+serde = { workspace = true }
