@@ -204,6 +204,17 @@ fn classify(
         return Some(SessionState::Failed);
     }
 
+    // Rule 3: the session file says Claude is waiting on the user. This sits
+    // directly below liveness because it is the most specific thing the file can
+    // tell us, and it must outrank the stall rule -- a session parked on a
+    // permission prompt is Blocked, not hung.
+    //
+    // Keying this to the file rather than to an event is what makes Blocked
+    // stable: it holds for exactly as long as Claude is actually waiting.
+    if facts.disk_status == DiskStatus::Waiting {
+        return Some(SessionState::Blocked);
+    }
+
     // 5. busy, but silent past the stall threshold
     if facts.disk_status == DiskStatus::Busy
         && now.saturating_sub(facts.last_activity_at) > th.stall_after
@@ -569,5 +580,55 @@ mod tests {
         let mut f = facts();
         f.disk_status = DiskStatus::Idle;
         assert_eq!(classify(None, &f, &th(), 10_000), Some(SessionState::Done));
+    }
+
+    /// Rule 3: the file says Claude is waiting on the user.
+    #[test]
+    fn rule_3_waiting_is_blocked() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Waiting;
+        f.waiting_for = Some("Bash command needs approval".to_string());
+        assert_eq!(classify(None, &f, &th(), 1_000), Some(SessionState::Blocked));
+    }
+
+    /// Rule 3 outranks the stall rule. A session parked on a permission prompt
+    /// for ten minutes is Blocked -- it is waiting on YOU, not hung.
+    #[test]
+    fn rule_3_outranks_the_stall_rule() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Waiting;
+        f.last_activity_at = 0;
+        let now = 10 * 60 * 1_000; // well past stall_after
+        assert_eq!(classify(None, &f, &th(), now), Some(SessionState::Blocked));
+    }
+
+    /// Blocked is STABLE. This is the entire reason rule 3 is keyed to the file
+    /// rather than to an event: consecutive ticks must both report Blocked. The
+    /// event-driven version failed exactly here -- events drain each tick while
+    /// the session still reads `busy` on disk, so tick two fell through to
+    /// Stalled and the row flapped between red and amber.
+    #[test]
+    fn rule_3_blocked_persists_across_ticks() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Waiting;
+        f.last_activity_at = 0;
+        let first = classify(None, &f, &th(), 1_000);
+        let second = classify(None, &f, &th(), 5 * 60 * 1_000);
+        assert_eq!(first, Some(SessionState::Blocked));
+        assert_eq!(second, Some(SessionState::Blocked), "must not decay into Stalled");
+    }
+
+    /// Liveness still wins: a dead process is Failed even if the last status it
+    /// managed to write was `waiting`.
+    #[test]
+    fn rules_1_and_2_still_outrank_rule_3() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Waiting;
+        f.process_live = false;
+        assert_eq!(classify(None, &f, &th(), 1_000), Some(SessionState::Failed));
+
+        f.process_live = true;
+        f.session_file_present = false;
+        assert_eq!(classify(None, &f, &th(), 1_000), None);
     }
 }
