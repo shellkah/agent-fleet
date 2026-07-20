@@ -65,22 +65,40 @@ impl ActivityReader {
         .unwrap_or(meta.updated_at);
 
         Activity {
-            step: self.step(meta),
+            step: self.step(meta, &tasks_dir),
             last_at,
         }
     }
 
-    /// The fallback chain from spec §5. Rung 1 arrives in Task 7.
+    /// The fallback chain from spec §5, in priority order. First rung with
+    /// something to say wins; ties are impossible because each rung reads a
+    /// different source.
     ///
-    /// Rung 0 stays on top and now truncates like every other rung: the
-    /// reason is a string Claude Code chose, not one this reader bounded,
-    /// and a dialog's own wording can run past what the panel can show.
-    fn step(&self, meta: &SessionMeta) -> String {
+    /// 0. `waiting_for`, when the session file says `status == "waiting"`
+    /// 1. `activeForm` of the `in_progress` task in `tasks/<sid>/*.json`
+    /// 2. the last `tool_use` seen anywhere in the transcript
+    /// 3. the first non-blank line of the last assistant text
+    /// 4. the bare disk status
+    ///
+    /// Rung 0 sits above rung 1 because the two describe different things:
+    /// an in-progress task is what the session set out to do, while
+    /// `waiting_for` is what it is stuck on *right now*, written by Claude
+    /// Code for the specific dialog on screen. A blocked row reading
+    /// "Transitioning to implementation planning" tells you nothing about
+    /// the prompt that is actually holding it up.
+    ///
+    /// The rung-4 match stays exhaustive over all four `DiskStatus`
+    /// variants with no catch-all, so a fifth whitelisted value breaks the
+    /// build here rather than silently printing `Idle`.
+    fn step(&self, meta: &SessionMeta, tasks_dir: &Path) -> String {
         if meta.status == DiskStatus::Waiting {
             let reason = meta.waiting_for.as_deref().unwrap_or_default().trim();
             if !reason.is_empty() {
                 return truncate_step(reason);
             }
+        }
+        if let Some(active) = in_progress_active_form(tasks_dir) {
+            return truncate_step(&active);
         }
         if let Some(tool) = self.last_tool.get(&meta.session_id) {
             return tool.clone();
@@ -324,6 +342,58 @@ fn truncate_step(s: &str) -> String {
     let mut out: String = s.chars().take(STEP_MAX - 1).collect();
     out.push('…');
     out
+}
+
+/// Rung 1: `tasks/<sessionId>/<n>.json` with `status == "in_progress"`.
+///
+/// Task files are named `1.json` … `10.json`, unpadded, so lexicographic
+/// order is `1, 10, 2`. Sorting numerically keeps "the first in-progress
+/// task" stable. Sibling `.lock` and `.highwatermark` entries are skipped,
+/// and a directory with no JSON at all — observed on a live busy session —
+/// simply falls through.
+fn in_progress_active_form(tasks_dir: &Path) -> Option<String> {
+    let Ok(entries) = std::fs::read_dir(tasks_dir) else {
+        return None;
+    };
+
+    let mut files: Vec<(u64, PathBuf)> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+        .map(|p| {
+            let n = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(u64::MAX);
+            (n, p)
+        })
+        .collect();
+    files.sort();
+
+    for (_, path) in files {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(task) = serde_json::from_str::<RawTask>(&text) else {
+            continue; // torn write, or a shape we do not know
+        };
+        if task.status.as_deref() != Some("in_progress") {
+            continue;
+        }
+        let active = task.active_form.unwrap_or_default();
+        if !active.trim().is_empty() {
+            return Some(active);
+        }
+    }
+    None
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTask {
+    status: Option<String>,
+    active_form: Option<String>,
 }
 
 #[cfg(test)]
@@ -704,5 +774,206 @@ mod tests {
 
         let mut r = ActivityReader::new(d.path().to_path_buf());
         assert_eq!(r.read(&meta(DiskStatus::Busy)).step, "Bash: Build the crate");
+    }
+
+    /// Verbatim `~/.claude/tasks/<sid>/8.json`, including the absent
+    /// trailing newline that Claude Code writes.
+    const REAL_TASK_IN_PROGRESS: &str = r#"{
+    "id": "8",
+    "subject": "Transition to implementation",
+    "description": "Invoke writing-plans skill to create the implementation plan",
+    "activeForm": "Transitioning to implementation planning",
+    "status": "in_progress",
+    "blocks": [],
+    "blockedBy": []
+  }"#;
+
+    /// Verbatim `~/.claude/tasks/<sid>/1.json`.
+    const REAL_TASK_COMPLETED: &str = r#"{
+    "id": "1",
+    "subject": "Explore project context",
+    "description": "Check files, docs, recent commits, and verify feasibility",
+    "activeForm": "Exploring project context",
+    "status": "completed",
+    "blocks": [],
+    "blockedBy": []
+  }"#;
+
+    fn write_edit_transcript(d: &TempDir) {
+        d.write(
+            &transcript_rel(),
+            &format!(
+                "{META_LINE}\n{}\n",
+                tool_line("Edit", r#"{"file_path":"/home/fxxx/projects/claude-overlay/src/main.rs"}"#)
+            ),
+        );
+    }
+
+    #[test]
+    fn waiting_for_outranks_the_in_progress_task() {
+        // Rung 0 beats rung 1, which is the only pair in the chain where
+        // the winner is not simply the more recent fact. A session holding
+        // a permission dialog open still has an in-progress task and a last
+        // tool call, and both went stale the moment the dialog appeared:
+        // what the row has to say is what it is waiting for.
+        let d = TempDir::new("act-rung0-beats-rung1");
+        write_edit_transcript(&d);
+        d.write(&format!("tasks/{SID}/8.json"), REAL_TASK_IN_PROGRESS);
+
+        let mut r = ActivityReader::new(d.path().to_path_buf());
+
+        // Busy: rung 1 wins, because rung 0 has nothing to offer.
+        assert_eq!(
+            r.read(&meta(DiskStatus::Busy)).step,
+            "Transitioning to implementation planning"
+        );
+
+        // The same session and the same files, now holding a dialog open.
+        assert_eq!(r.read(&meta_waiting("input needed")).step, "input needed");
+    }
+
+    #[test]
+    fn an_in_progress_task_outranks_the_transcript() {
+        let d = TempDir::new("act-rung1");
+        write_edit_transcript(&d);
+        d.write(&format!("tasks/{SID}/1.json"), REAL_TASK_COMPLETED);
+        d.write(&format!("tasks/{SID}/8.json"), REAL_TASK_IN_PROGRESS);
+
+        let mut r = ActivityReader::new(d.path().to_path_buf());
+        assert_eq!(
+            r.read(&meta(DiskStatus::Busy)).step,
+            "Transitioning to implementation planning"
+        );
+    }
+
+    #[test]
+    fn non_json_siblings_in_the_task_directory_are_ignored() {
+        // A real task directory contains `.lock` (0 bytes) and
+        // `.highwatermark` (a bare integer) next to the numbered files.
+        let d = TempDir::new("act-siblings");
+        write_edit_transcript(&d);
+        d.write(&format!("tasks/{SID}/.lock"), "");
+        d.write(&format!("tasks/{SID}/.highwatermark"), "6");
+        d.write(&format!("tasks/{SID}/8.json"), REAL_TASK_IN_PROGRESS);
+
+        let mut r = ActivityReader::new(d.path().to_path_buf());
+        assert_eq!(
+            r.read(&meta(DiskStatus::Busy)).step,
+            "Transitioning to implementation planning"
+        );
+    }
+
+    #[test]
+    fn task_files_are_ordered_numerically_not_lexicographically() {
+        // Unpadded names sort as 1, 10, 2 as strings. Two in-progress tasks
+        // is not supposed to happen, but the pick must still be stable.
+        let d = TempDir::new("act-order");
+        write_edit_transcript(&d);
+        d.write(
+            &format!("tasks/{SID}/2.json"),
+            r#"{"id":"2","activeForm":"Second task","status":"in_progress"}"#,
+        );
+        d.write(
+            &format!("tasks/{SID}/10.json"),
+            r#"{"id":"10","activeForm":"Tenth task","status":"in_progress"}"#,
+        );
+
+        let mut r = ActivityReader::new(d.path().to_path_buf());
+        assert_eq!(r.read(&meta(DiskStatus::Busy)).step, "Second task");
+    }
+
+    #[test]
+    fn only_completed_tasks_fall_through_to_the_transcript() {
+        let d = TempDir::new("act-rung1-through");
+        write_edit_transcript(&d);
+        d.write(&format!("tasks/{SID}/1.json"), REAL_TASK_COMPLETED);
+
+        let mut r = ActivityReader::new(d.path().to_path_buf());
+        assert_eq!(r.read(&meta(DiskStatus::Busy)).step, "Edit: src/main.rs");
+    }
+
+    #[test]
+    fn a_task_directory_with_no_json_files_falls_through() {
+        // Observed on a live `busy` session: only `.lock` and
+        // `.highwatermark` in the directory.
+        let d = TempDir::new("act-emptytasks");
+        write_edit_transcript(&d);
+        d.write(&format!("tasks/{SID}/.lock"), "");
+        d.write(&format!("tasks/{SID}/.highwatermark"), "6");
+
+        let mut r = ActivityReader::new(d.path().to_path_buf());
+        assert_eq!(r.read(&meta(DiskStatus::Busy)).step, "Edit: src/main.rs");
+    }
+
+    #[test]
+    fn malformed_and_truncated_task_files_fall_through() {
+        let d = TempDir::new("act-badtasks");
+        write_edit_transcript(&d);
+        d.write(&format!("tasks/{SID}/1.json"), "{\"id\": \"1\", \"stat");
+        d.write(&format!("tasks/{SID}/2.json"), &REAL_TASK_IN_PROGRESS[..40]);
+        d.write(&format!("tasks/{SID}/3.json"), "");
+        // An in-progress task with a blank activeForm carries no information.
+        d.write(
+            &format!("tasks/{SID}/4.json"),
+            r#"{"id":"4","activeForm":"   ","status":"in_progress"}"#,
+        );
+
+        let mut r = ActivityReader::new(d.path().to_path_buf());
+        assert_eq!(r.read(&meta(DiskStatus::Busy)).step, "Edit: src/main.rs");
+    }
+
+    #[test]
+    fn the_whole_chain_falls_through_rung_by_rung() {
+        let d = TempDir::new("act-chain");
+        let rel = transcript_rel();
+        let mut r = ActivityReader::new(d.path().to_path_buf());
+        let m = meta(DiskStatus::Busy);
+
+        // Rung 4: nothing on disk but the session file.
+        d.write(&rel, &format!("{META_LINE}\n"));
+        assert_eq!(r.read(&m).step, "Busy");
+
+        // Rung 3: an assistant text arrives.
+        d.append(&rel, &format!("{}\n", text_line("Reading the spec now.")));
+        assert_eq!(r.read(&m).step, "Reading the spec now.");
+
+        // Rung 2: a tool_use outranks it.
+        d.append(
+            &rel,
+            &format!("{}\n", tool_line("Bash", r#"{"command":"cargo test","description":"Run the suite"}"#)),
+        );
+        assert_eq!(r.read(&m).step, "Bash: Run the suite");
+
+        // Rung 1: an in-progress task outranks everything.
+        d.write(&format!("tasks/{SID}/8.json"), REAL_TASK_IN_PROGRESS);
+        assert_eq!(r.read(&m).step, "Transitioning to implementation planning");
+
+        // …and when that task completes, the chain falls back to rung 2.
+        d.write(&format!("tasks/{SID}/8.json"), REAL_TASK_COMPLETED);
+        assert_eq!(r.read(&m).step, "Bash: Run the suite");
+
+        // Rung 0: a dialog opens, and it outranks every rung below —
+        // including an in-progress task put back on disk underneath it.
+        d.write(&format!("tasks/{SID}/8.json"), REAL_TASK_IN_PROGRESS);
+        assert_eq!(
+            r.read(&meta_waiting("sandbox request")).step,
+            "sandbox request"
+        );
+    }
+
+    #[test]
+    fn a_long_active_form_is_truncated() {
+        let d = TempDir::new("act-longtask");
+        write_edit_transcript(&d);
+        let long = "Doing something with a really very extremely long name indeed and then some";
+        d.write(
+            &format!("tasks/{SID}/1.json"),
+            &format!(r#"{{"id":"1","activeForm":"{long}","status":"in_progress"}}"#),
+        );
+
+        let mut r = ActivityReader::new(d.path().to_path_buf());
+        let step = r.read(&meta(DiskStatus::Busy)).step;
+        assert_eq!(step.chars().count(), STEP_MAX);
+        assert!(step.ends_with('…'));
     }
 }
