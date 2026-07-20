@@ -215,6 +215,17 @@ fn classify(
         return Some(SessionState::Blocked);
     }
 
+    // Rule 4: the user dropped this session to a shell (`!` in the REPL). That
+    // is a deliberate detour, not a finished turn, so it resolves to the calm
+    // `Idle` and must NEVER fall through to `Done` -- otherwise every `!`
+    // raises a false alert thirty seconds later, in every session.
+    //
+    // It sits above the stall rule for the same reason rule 3 does: a shell the
+    // user left open is a decision, not a hang, however long it has been quiet.
+    if facts.disk_status == DiskStatus::Shell {
+        return Some(SessionState::Idle);
+    }
+
     // 5. busy, but silent past the stall threshold
     if facts.disk_status == DiskStatus::Busy
         && now.saturating_sub(facts.last_activity_at) > th.stall_after
@@ -630,5 +641,96 @@ mod tests {
         f.process_live = true;
         f.session_file_present = false;
         assert_eq!(classify(None, &f, &th(), 1_000), None);
+    }
+
+    /// Rule 4: `shell` means the user dropped this session to a shell. A
+    /// detour, not a finished turn, so it resolves to the calm `Idle`.
+    #[test]
+    fn rule_4_shell_is_idle() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Shell;
+        assert_eq!(classify(None, &f, &th(), 10_000), Some(SessionState::Idle));
+    }
+
+    /// The false-alert-on-every-`!` bug, pinned. Busy -> Shell is the exact
+    /// sequence typing `!` produces. Without rule 4 it reaches rule 7, whose
+    /// ack carry-over does not apply because the previous state was `Busy`,
+    /// and lands on rule 8 as `Done` -- which escalates into a desktop
+    /// notification thirty seconds later. `Shell` must never produce `Done`,
+    /// and more generally must never produce any state that wants attention.
+    #[test]
+    fn rule_4_shell_never_raises_done() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Shell;
+        let prev = tracked(SessionState::Busy, 0, 1_000);
+        let got = classify(Some(&prev), &f, &th(), 10_000);
+
+        assert_eq!(got, Some(SessionState::Idle));
+        assert_ne!(got, Some(SessionState::Done), "typing `!` is not a finished turn");
+        assert!(
+            !got.expect("a live session stays on the roster").needs_attention(),
+            "shell must never raise attention"
+        );
+    }
+
+    /// Rule 4 sits ABOVE the stall rule, and that ordering is load-bearing: a
+    /// shell the user left open for an hour is a decision, not a hang. Written
+    /// as an ordering test because the stall rule's `disk_status == Busy` guard
+    /// is one plausible edit away from `!= Idle`, which would start reporting
+    /// `Stalled` here the moment rule 4 slipped below it.
+    #[test]
+    fn rule_4_outranks_the_stall_rule() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Shell;
+        f.last_activity_at = 0;
+        let prev = tracked(SessionState::Busy, 0, 0);
+        let got = classify(Some(&prev), &f, &th(), 60 * 60 * 1_000);
+
+        assert_eq!(got, Some(SessionState::Idle));
+        assert_ne!(got, Some(SessionState::Stalled), "an hour in a shell is not a stall");
+    }
+
+    /// Whatever the session was doing before, `shell` resolves to the same calm
+    /// state. `Idle` is the only thing rule 4 can ever produce, which is what
+    /// makes leaving a shell open indefinitely a safe thing to do.
+    #[test]
+    fn rule_4_shell_is_idle_from_every_previous_state() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Shell;
+        for prev_state in [
+            SessionState::Busy,
+            SessionState::Idle,
+            SessionState::Done,
+            SessionState::Blocked,
+            SessionState::Stalled,
+            SessionState::Failed,
+        ] {
+            let prev = tracked(prev_state, 1, 0);
+            assert_eq!(
+                classify(Some(&prev), &f, &th(), 10_000),
+                Some(SessionState::Idle),
+                "{} -> shell must be Idle",
+                prev_state.label()
+            );
+        }
+        assert_eq!(
+            classify(None, &f, &th(), 10_000),
+            Some(SessionState::Idle),
+            "and on first sight too"
+        );
+    }
+
+    /// Liveness still wins: a session whose last written status was `shell` and
+    /// whose process has since died is Failed, not quietly Idle.
+    #[test]
+    fn rules_1_and_2_still_outrank_rule_4() {
+        let mut f = facts();
+        f.disk_status = DiskStatus::Shell;
+        f.process_live = false;
+        assert_eq!(classify(None, &f, &th(), 10_000), Some(SessionState::Failed));
+
+        f.process_live = true;
+        f.session_file_present = false;
+        assert_eq!(classify(None, &f, &th(), 10_000), None);
     }
 }
