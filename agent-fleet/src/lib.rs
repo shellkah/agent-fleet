@@ -9,5 +9,8 @@ mod proc;
 mod discovery;
 mod activity;
 pub mod dump;
+pub mod watch;
 #[cfg(test)]
 mod testutil;
+#[cfg(test)]
+mod test_support;
