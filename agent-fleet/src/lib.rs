@@ -10,6 +10,8 @@ mod discovery;
 mod activity;
 pub mod dump;
 pub mod watch;
+pub mod focus;
+pub mod app;
 #[cfg(test)]
 mod testutil;
 #[cfg(test)]
