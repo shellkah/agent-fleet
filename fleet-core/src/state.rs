@@ -371,6 +371,199 @@ mod tests {
     }
 
     #[test]
+    fn entering_attention_from_calm_increments_the_generation() {
+        let prev = tracked(SessionState::Busy, 0, 1_000);
+        let mut f = facts();
+        f.disk_status = DiskStatus::Waiting;
+        f.waiting_for = Some("Bash command needs approval".to_string());
+        let t = derive(Some(&prev), &f, &th(), 5_000).unwrap();
+        assert_eq!(t.state, SessionState::Blocked);
+        assert_eq!(t.attention_gen, 1);
+        assert_eq!(t.entered_at, 5_000);
+        assert!(t.show_alert());
+    }
+
+    #[test]
+    fn staying_in_one_attention_state_keeps_the_generation_and_the_clock() {
+        let mut prev = tracked(SessionState::Blocked, 1, 1_000);
+        prev.notified_at = Some(31_000);
+        let mut f = facts();
+        f.disk_status = DiskStatus::Waiting;
+        f.waiting_for = Some("Bash command needs approval".to_string());
+        let t = derive(Some(&prev), &f, &th(), 41_000).unwrap();
+        assert_eq!(t.attention_gen, 1, "the same prompt is the same episode");
+        assert_eq!(t.entered_at, 1_000, "the escalation clock must not restart");
+        assert_eq!(t.notified_at, Some(31_000), "and neither must the ladder");
+    }
+
+    #[test]
+    fn done_to_blocked_starts_a_new_generation_and_does_not_inherit_the_ack() {
+        // The reason acknowledgment is generation-keyed at all. The user
+        // acknowledged a finished turn; a permission prompt arriving afterwards
+        // is a different thing to want and must be able to shout again.
+        let mut prev = tracked(SessionState::Done, 1, 1_000);
+        prev.acked_gen = Some(1);
+        prev.notified_at = Some(31_000);
+        prev.renotified = true;
+        assert!(prev.acknowledged(), "precondition: the Done was acknowledged");
+
+        let mut f = facts();
+        f.disk_status = DiskStatus::Waiting;
+        f.waiting_for = Some("Bash command needs approval".to_string());
+        let t = derive(Some(&prev), &f, &th(), 61_000).unwrap();
+
+        assert_eq!(t.state, SessionState::Blocked);
+        assert_eq!(t.attention_gen, 2, "a different attention state is a new episode");
+        assert_eq!(t.acked_gen, Some(1), "the old ack is kept but is now stale");
+        assert!(!t.acknowledged(), "the prompt must not hide behind the ack for the turn");
+        assert!(t.show_alert());
+        assert_eq!(t.entered_at, 61_000);
+        assert_eq!(t.notified_at, None, "escalation is per generation and restarts");
+        assert!(!t.renotified);
+    }
+
+    #[test]
+    fn every_hop_between_two_different_attention_states_bumps_the_generation() {
+        let mut t = tracked(SessionState::Done, 1, 1_000);
+        t.acked_gen = Some(1);
+
+        // Done -> Blocked
+        let mut f = facts();
+        f.disk_status = DiskStatus::Waiting;
+        f.waiting_for = Some("Bash command needs approval".to_string());
+        let t = derive(Some(&t), &f, &th(), 2_100).unwrap();
+        assert_eq!((t.state, t.attention_gen), (SessionState::Blocked, 2));
+        assert!(!t.acknowledged());
+
+        // Blocked -> Failed
+        let mut f = facts();
+        f.process_live = false;
+        let t = derive(Some(&t), &f, &th(), 3_000).unwrap();
+        assert_eq!((t.state, t.attention_gen), (SessionState::Failed, 3));
+        assert!(!t.acknowledged());
+    }
+
+    #[test]
+    fn busy_to_stalled_is_a_new_generation_because_stalled_wants_attention() {
+        let prev = tracked(SessionState::Busy, 0, 1_000);
+        let mut f = facts();
+        f.last_activity_at = 1_000;
+        let t = derive(Some(&prev), &f, &th(), 200_000).unwrap();
+        assert_eq!(t.state, SessionState::Stalled);
+        assert_eq!(t.attention_gen, 1);
+        assert_eq!(t.entered_at, 200_000);
+        assert!(t.show_alert());
+    }
+
+    #[test]
+    fn leaving_an_attention_state_acknowledges_it() {
+        let mut prev = tracked(SessionState::Done, 1, 1_000);
+        prev.notified_at = Some(31_000);
+        assert!(!prev.acknowledged(), "precondition: it was never acknowledged");
+
+        let t = derive(Some(&prev), &facts(), &th(), 2_000).unwrap();
+        assert_eq!(t.state, SessionState::Busy);
+        assert_eq!(t.attention_gen, 1, "leaving does not open a new episode");
+        assert_eq!(t.acked_gen, Some(1));
+        assert!(t.acknowledged());
+        assert!(!t.show_alert());
+        assert_eq!(t.notified_at, None, "the ladder is reset for the next episode");
+    }
+
+    #[test]
+    fn re_entering_attention_after_leaving_alerts_again() {
+        let prev = tracked(SessionState::Done, 1, 1_000);
+        let busy = derive(Some(&prev), &facts(), &th(), 2_000).unwrap();
+        assert!(busy.acknowledged());
+
+        let mut f = facts();
+        f.disk_status = DiskStatus::Idle;
+        let done = derive(Some(&busy), &f, &th(), 9_000).unwrap();
+        assert_eq!(done.state, SessionState::Done);
+        assert_eq!(done.attention_gen, 2);
+        assert!(!done.acknowledged(), "the auto-ack was for the previous episode");
+        assert!(done.show_alert());
+    }
+
+    #[test]
+    fn a_focused_tab_acknowledges_an_episode_that_opens_this_very_tick() {
+        let prev = tracked(SessionState::Busy, 0, 1_000);
+        let mut f = facts();
+        f.disk_status = DiskStatus::Waiting;
+        f.waiting_for = Some("Bash command needs approval".to_string());
+        f.tab_focused = true;
+        let t = derive(Some(&prev), &f, &th(), 5_000).unwrap();
+        assert_eq!(t.state, SessionState::Blocked);
+        assert_eq!(t.attention_gen, 1);
+        assert!(t.acknowledged(), "you are looking straight at it");
+        assert!(!t.show_alert());
+    }
+
+    #[test]
+    fn a_focused_tab_acknowledges_a_standing_alert_without_changing_the_state() {
+        let prev = tracked(SessionState::Blocked, 1, 1_000);
+        assert!(prev.show_alert());
+        let mut f = facts();
+        f.disk_status = DiskStatus::Waiting;
+        f.waiting_for = Some("Bash command needs approval".to_string());
+        f.tab_focused = true;
+        let t = derive(Some(&prev), &f, &th(), 3_000).unwrap();
+        assert_eq!(t.state, SessionState::Blocked, "you still have not answered it");
+        assert_eq!(t.attention_gen, 1);
+        assert!(!t.show_alert(), "but it stops escalating");
+    }
+
+    #[test]
+    fn a_focused_tab_acknowledges_a_brand_new_session_too() {
+        let mut f = facts();
+        f.process_live = false;
+        f.tab_focused = true;
+        let t = derive(None, &f, &th(), 10_000).unwrap();
+        assert_eq!(t.state, SessionState::Failed);
+        assert!(t.acknowledged());
+    }
+
+    #[test]
+    fn a_whole_session_lifetime_walks_the_expected_generations() {
+        // busy
+        let t = derive(None, &facts(), &th(), 1_000).unwrap();
+        assert_eq!((t.state, t.attention_gen), (SessionState::Busy, 0));
+
+        // a permission prompt lands: the session file flips to `waiting`
+        let mut f = facts();
+        f.disk_status = DiskStatus::Waiting;
+        f.waiting_for = Some("Bash command needs approval".to_string());
+        let t = derive(Some(&t), &f, &th(), 2_500).unwrap();
+        assert_eq!((t.state, t.attention_gen), (SessionState::Blocked, 1));
+        assert!(t.show_alert());
+
+        // the user answers, claude goes back to work
+        let t = derive(Some(&t), &facts(), &th(), 3_000).unwrap();
+        assert_eq!((t.state, t.attention_gen), (SessionState::Busy, 1));
+        assert!(!t.show_alert());
+
+        // it finishes: the file flips to `idle`, and rule 8 fires because the
+        // Busy tick in between means this is a fresh finish
+        let mut f = facts();
+        f.disk_status = DiskStatus::Idle;
+        let t = derive(Some(&t), &f, &th(), 4_500).unwrap();
+        assert_eq!((t.state, t.attention_gen), (SessionState::Done, 2));
+        assert!(t.show_alert(), "a fresh finish alerts even though the prompt was acked");
+
+        // the user clicks the row -- Phase 3's Roster::acknowledge, by hand here
+        let mut t = t;
+        t.acked_gen = Some(t.attention_gen);
+
+        // and the next tick settles
+        let mut f = facts();
+        f.disk_status = DiskStatus::Idle;
+        let t = derive(Some(&t), &f, &th(), 5_000).unwrap();
+        assert_eq!((t.state, t.attention_gen), (SessionState::Idle, 2));
+        assert!(!t.show_alert());
+        assert_eq!(t.started_at, 1_000, "one session throughout");
+    }
+
+    #[test]
     fn session_id_is_a_transparent_string_newtype() {
         let a = SessionId::new("e5cc6d48-a8c9-4b17-b619-ef3065154ec3");
         let b = SessionId("e5cc6d48-a8c9-4b17-b619-ef3065154ec3".to_string());
