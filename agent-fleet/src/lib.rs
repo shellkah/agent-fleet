@@ -5,3 +5,6 @@
 //! only — readers land in Phase 2, the watch loop in Phase 3.
 
 pub mod config;
+mod proc;
+#[cfg(test)]
+mod testutil;
