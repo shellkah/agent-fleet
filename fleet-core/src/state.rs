@@ -124,6 +124,64 @@ pub struct Facts {
     pub tab_focused: bool,
 }
 
+/// The three configurable durations, already in milliseconds. The binary parses
+/// `"30s"` once, at the config boundary; the core only ever sees numbers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Thresholds {
+    /// Busy but silent for longer than this becomes `Stalled`.
+    pub stall_after: Millis,
+    /// An unacknowledged alert older than this raises a desktop notification.
+    pub escalate_after: Millis,
+    /// Still unacknowledged at this point: re-notify once, then never again.
+    pub renotify_after: Millis,
+}
+
+impl Default for Thresholds {
+    /// The design's §9 defaults: stall 3m, escalate 30s, re-notify 5m.
+    fn default() -> Self {
+        Thresholds {
+            stall_after: 180_000,
+            escalate_after: 30_000,
+            renotify_after: 300_000,
+        }
+    }
+}
+
+/// What the core remembers about a session between ticks.
+#[derive(Clone, Debug)]
+pub struct Tracked {
+    pub state: SessionState,
+    /// Bumped on entering an attention state from a calm one, **and** on moving
+    /// between two different attention states. Never decreases.
+    pub attention_gen: u64,
+    /// The generation the user acknowledged, if any.
+    pub acked_gen: Option<u64>,
+    /// When `state` was entered. Both escalation timers are measured from here.
+    pub entered_at: Millis,
+    /// When the first notification fired for the current generation.
+    pub notified_at: Option<Millis>,
+    /// Whether the single permitted re-notification has fired for the current
+    /// generation.
+    pub renotified: bool,
+    /// When agent-fleet first saw this session. `Facts` carries no session start
+    /// time, so this is first-observed-at, not process start.
+    pub started_at: Millis,
+}
+
+impl Tracked {
+    /// Acknowledged iff the recorded generation is the current one. A plain
+    /// boolean here would let an ack given for a finished turn hide a
+    /// permission prompt that arrived afterwards.
+    pub fn acknowledged(&self) -> bool {
+        self.acked_gen == Some(self.attention_gen)
+    }
+
+    /// Whether the row highlights and the escalation ladder runs.
+    pub fn show_alert(&self) -> bool {
+        self.state.needs_attention() && !self.acknowledged()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +311,49 @@ mod tests {
         assert_eq!(a.disk_status, DiskStatus::Busy, "the baseline is untouched");
         assert_eq!(a.waiting_for, None);
         assert_eq!(b.waiting_for.as_deref(), Some("Bash command needs approval"));
+    }
+
+    #[test]
+    fn thresholds_default_to_the_design_table() {
+        let t = crate::testkit::th();
+        assert_eq!(t.escalate_after, 30_000, "30s");
+        assert_eq!(t.renotify_after, 300_000, "5m");
+        assert_eq!(t.stall_after, 180_000, "3m");
+        assert_eq!(t, Thresholds::default());
+    }
+
+    #[test]
+    fn acknowledged_iff_the_recorded_generation_is_the_current_one() {
+        let mut t = crate::testkit::tracked(SessionState::Done, 1, 0);
+        assert!(!t.acknowledged(), "no ack recorded at all");
+        t.acked_gen = Some(0);
+        assert!(!t.acknowledged(), "an ack for a previous episode is stale");
+        t.acked_gen = Some(1);
+        assert!(t.acknowledged());
+        t.acked_gen = Some(2);
+        assert!(!t.acknowledged(), "an ack for a generation we never reached counts for nothing");
+    }
+
+    #[test]
+    fn show_alert_needs_attention_and_the_absence_of_an_ack() {
+        let mut t = crate::testkit::tracked(SessionState::Blocked, 3, 0);
+        assert!(t.show_alert());
+
+        t.acked_gen = Some(3);
+        assert!(!t.show_alert(), "acknowledging silences the alert");
+        assert_eq!(t.state, SessionState::Blocked, "but it does not change the state");
+
+        t.state = SessionState::Busy;
+        t.acked_gen = None;
+        assert!(!t.show_alert(), "a calm state never alerts, acked or not");
+    }
+
+    #[test]
+    fn generation_zero_means_the_session_has_never_wanted_anything() {
+        let t = crate::testkit::tracked(SessionState::Busy, 0, 0);
+        assert_eq!(t.attention_gen, 0);
+        assert_eq!(t.acked_gen, None);
+        assert!(!t.acknowledged());
+        assert!(!t.show_alert());
     }
 }
