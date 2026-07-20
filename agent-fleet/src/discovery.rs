@@ -379,4 +379,72 @@ mod tests {
         assert!(discover(d.path(), &FakeTree::new()).is_empty());
         assert!(discover(&d.join("nope"), &FakeTree::new()).is_empty());
     }
+
+    #[test]
+    fn a_busy_session_file_with_a_dead_pid_is_not_live() {
+        // Half one of the check, in isolation: the pid is simply gone.
+        // The file still says "busy" — and is wrong. This is the ordinary
+        // case, not the exotic one: crashed sessions leave their file behind.
+        let d = TempDir::new("live-dead");
+        d.write("sessions/131419.json", REAL_BUSY);
+
+        let found = discover(d.path(), &FakeTree::new()); // nothing alive
+        assert_eq!(found.len(), 1, "a dead session must stay on the roster");
+        assert_eq!(found[0].status, DiskStatus::Busy, "the file still claims busy");
+        assert!(!found[0].live, "but liveness is checked, never trusted");
+    }
+
+    #[test]
+    fn a_live_pid_with_a_mismatched_proc_start_is_not_live() {
+        // Half two of the check, in isolation: pid 131419 exists, but it
+        // booted at a different time, so it is a different process that
+        // merely inherited the number. Without this half the panel would
+        // bind a row to a stranger and report it as a running session.
+        let d = TempDir::new("live-reuse");
+        d.write("sessions/131419.json", REAL_BUSY); // procStart "9027978"
+
+        let reused = FakeTree::new().alive(131419, "25859");
+        let found = discover(d.path(), &reused);
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].live, "pid reuse must not resurrect the row");
+    }
+
+    #[test]
+    fn both_halves_agreeing_is_the_only_way_to_be_live() {
+        let d = TempDir::new("live-ok");
+        d.write("sessions/131419.json", REAL_BUSY);
+
+        let found = discover(d.path(), &FakeTree::new().alive(131419, "9027978"));
+        assert!(found[0].live);
+    }
+
+    #[test]
+    fn liveness_is_independent_of_the_status_field() {
+        // An idle-on-disk session that is genuinely running, and a
+        // busy-on-disk session that is genuinely dead. Neither field
+        // predicts the other.
+        let d = TempDir::new("live-orthogonal");
+        d.write("sessions/131419.json", REAL_BUSY); // busy, will be dead
+        d.write("sessions/14188.json", REAL_IDLE); // idle, will be alive
+
+        let found = discover(d.path(), &FakeTree::new().alive(14188, "234057"));
+        let by_pid = |pid: u32| found.iter().find(|m| m.pid == pid).expect("row");
+
+        assert_eq!(by_pid(131419).status, DiskStatus::Busy);
+        assert!(!by_pid(131419).live);
+        assert_eq!(by_pid(14188).status, DiskStatus::Idle);
+        assert!(by_pid(14188).live);
+    }
+
+    #[test]
+    fn a_session_file_without_proc_start_degrades_to_a_pid_check() {
+        let d = TempDir::new("live-noprocstart");
+        d.write(
+            "sessions/79.json",
+            r#"{"pid":79,"sessionId":"dddddddd-0000-0000-0000-000000000000","status":"busy"}"#,
+        );
+
+        assert!(discover(d.path(), &FakeTree::new().alive(79, "12345"))[0].live);
+        assert!(!discover(d.path(), &FakeTree::new())[0].live);
+    }
 }
