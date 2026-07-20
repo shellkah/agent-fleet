@@ -6,5 +6,6 @@
 
 pub mod config;
 mod proc;
+mod discovery;
 #[cfg(test)]
 mod testutil;
