@@ -95,6 +95,35 @@ impl SessionState {
     }
 }
 
+/// The per-tick snapshot the shell assembles and the core consumes. This is
+/// the model's entire input surface — if it is not in here, `derive` cannot
+/// see it.
+#[derive(Clone, Debug)]
+pub struct Facts {
+    pub pid: u32,
+    pub session_id: SessionId,
+    /// A `String`, not a `PathBuf`: the core is filesystem-free by construction.
+    pub cwd: String,
+    pub name: String,
+    pub disk_status: DiskStatus,
+    /// Why Claude is waiting, straight from the session file's `waitingFor`.
+    /// Meaningful only when `disk_status == DiskStatus::Waiting`, where rule 3
+    /// (Task 6) uses it as the row's step text. `None` otherwise — including
+    /// for a `waiting` file that omitted the field, because tolerant parsing
+    /// never invents a reason it was not given.
+    pub waiting_for: Option<String>,
+    pub status_updated_at: Millis,
+    pub session_file_present: bool,
+    /// Pid alive **and** `procStart` matching `/proc/<pid>/stat` field 22.
+    /// Never derived from `disk_status`, which is only ever authoritative for
+    /// what Claude said, never for whether the process exists.
+    pub process_live: bool,
+    /// Newest mtime across the transcript and the task files.
+    pub last_activity_at: Millis,
+    pub step: String,
+    pub tab_focused: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +216,42 @@ mod tests {
                 assert_eq!(i == j, a == b, "{} vs {}", a.label(), b.label());
             }
         }
+    }
+
+    #[test]
+    fn the_baseline_fixture_is_a_live_busy_session_with_nothing_pending() {
+        let f = crate::testkit::facts();
+        assert!(f.session_file_present);
+        assert!(f.process_live);
+        assert_eq!(f.disk_status, DiskStatus::Busy);
+        assert!(!f.tab_focused);
+        assert!(!f.name.is_empty());
+        assert!(!f.step.is_empty());
+    }
+
+    #[test]
+    fn the_baseline_fixture_is_busy_and_is_not_waiting_on_the_user() {
+        // Task 6's rule-3 tests and Task 6b's rule-4 tests are this fixture
+        // with `disk_status` flipped to `Waiting` and to `Shell`. That only
+        // proves anything if the baseline is genuinely a busy, non-waiting
+        // session, so pin both halves of it here.
+        let f = crate::testkit::facts();
+        assert_eq!(f.disk_status, DiskStatus::Busy);
+        assert_eq!(f.waiting_for, None, "a busy session is not waiting on anyone");
+    }
+
+    #[test]
+    fn facts_is_a_snapshot_that_clones_independently() {
+        // Every later test perturbs a clone of the baseline. If `Facts` ever
+        // stopped being `Clone`, or grew a shared handle, those tests would
+        // start leaking state into one another instead of failing loudly.
+        let a = crate::testkit::facts();
+        let mut b = a.clone();
+        b.disk_status = DiskStatus::Waiting;
+        b.waiting_for = Some("Bash command needs approval".to_string());
+
+        assert_eq!(a.disk_status, DiskStatus::Busy, "the baseline is untouched");
+        assert_eq!(a.waiting_for, None);
+        assert_eq!(b.waiting_for.as_deref(), Some("Bash command needs approval"));
     }
 }
