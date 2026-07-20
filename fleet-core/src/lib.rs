@@ -9,9 +9,11 @@
 //! `DiskStatus` and `SessionId` directly out of a session file, which is the
 //! whole of serde's job here. Nothing in the core ever serializes itself.
 
+pub mod alert;
 pub mod state;
 
 #[cfg(test)]
 pub(crate) mod testkit;
 
+pub use alert::{Effect, escalate};
 pub use state::{derive, DiskStatus, Facts, Millis, SessionId, SessionState, Thresholds, Tracked};
