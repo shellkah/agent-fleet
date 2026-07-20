@@ -182,9 +182,59 @@ impl Tracked {
     }
 }
 
+/// The transition rules from the design's §5, in priority order — first match
+/// wins. `None` is rule 1: drop the session from the roster entirely.
+///
+/// The gap between rule 2 and rule 5 is where rules 3 and 4 belong; Task 6
+/// fills in `Waiting -> Blocked` and Task 6b fills in `Shell -> Idle`.
+#[allow(dead_code)]
+fn classify(
+    prev: Option<&Tracked>,
+    facts: &Facts,
+    th: &Thresholds,
+    now: Millis,
+) -> Option<SessionState> {
+    // 1. the session file is gone — a clean exit, not a crash
+    if !facts.session_file_present {
+        return None;
+    }
+
+    // 2. the file is still there but the process is not
+    if !facts.process_live {
+        return Some(SessionState::Failed);
+    }
+
+    // 5. busy, but silent past the stall threshold
+    if facts.disk_status == DiskStatus::Busy
+        && now.saturating_sub(facts.last_activity_at) > th.stall_after
+    {
+        return Some(SessionState::Stalled);
+    }
+
+    // 6. busy
+    if facts.disk_status == DiskStatus::Busy {
+        return Some(SessionState::Busy);
+    }
+
+    // 7. idle, and the user has already seen this session finish.
+    //    Only `Done`/`Idle` carry an ack forward: a `Busy` tick in between
+    //    means new work happened, so the next idle is a fresh finish that has
+    //    to alert again.
+    if let Some(p) = prev
+        && matches!(p.state, SessionState::Done | SessionState::Idle)
+        && p.acknowledged()
+    {
+        return Some(SessionState::Idle);
+    }
+
+    // 8. idle, unacknowledged
+    Some(SessionState::Done)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testkit::{facts, th, tracked};
 
     #[test]
     fn session_id_is_a_transparent_string_newtype() {
@@ -355,5 +405,44 @@ mod tests {
         assert_eq!(t.acked_gen, None);
         assert!(!t.acknowledged());
         assert!(!t.show_alert());
+    }
+
+    #[test]
+    fn rule_1_a_missing_session_file_drops_the_session() {
+        let mut f = facts();
+        f.session_file_present = false;
+        f.process_live = false;
+        assert_eq!(classify(None, &f, &th(), 10_000), None, "a clean exit is not a failure");
+    }
+
+    #[test]
+    fn rule_1_outranks_every_other_rule() {
+        let mut f = facts();
+        f.session_file_present = false;
+        f.process_live = false;              // rule 2 would say Failed
+        f.disk_status = DiskStatus::Waiting; // rule 3 will say Blocked once Task 6 lands
+        f.waiting_for = Some("Bash command needs approval".to_string());
+        let prev = tracked(SessionState::Blocked, 1, 0);
+        assert_eq!(classify(Some(&prev), &f, &th(), 10_000), None);
+    }
+
+    #[test]
+    fn rule_2_a_dead_process_is_failed_however_fresh_the_session_file_looks() {
+        let mut f = facts();
+        f.process_live = false;
+        f.disk_status = DiskStatus::Busy;
+        f.status_updated_at = 9_999;
+        assert_eq!(classify(None, &f, &th(), 10_000), Some(SessionState::Failed));
+    }
+
+    #[test]
+    fn rule_2_outranks_the_disk_status_and_the_stall_threshold() {
+        let mut f = facts();
+        f.process_live = false;
+        f.disk_status = DiskStatus::Idle;
+        f.last_activity_at = 0;
+        let mut prev = tracked(SessionState::Idle, 1, 0);
+        prev.acked_gen = Some(1);
+        assert_eq!(classify(Some(&prev), &f, &th(), 900_000), Some(SessionState::Failed));
     }
 }
