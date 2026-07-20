@@ -288,4 +288,154 @@ mod tests {
             "only the session that changed while we watched asks for attention"
         );
     }
+
+    #[test]
+    fn a_session_appearing_mid_run_is_admitted() {
+        let mut r = Roster::default();
+        let a = facts("a", "alpha", DiskStatus::Busy, 1_000);
+        r.tick(std::slice::from_ref(&a), &th(), 1_000);
+        assert_eq!(r.rows(1_000).len(), 1);
+
+        let b = facts("b", "bravo", DiskStatus::Busy, 2_000);
+        r.tick(&[a.clone(), b], &th(), 2_000);
+
+        let names: Vec<String> = r.rows(2_000).into_iter().map(|x| x.name).collect();
+        assert_eq!(names, vec!["alpha".to_string(), "bravo".to_string()]);
+    }
+
+    #[test]
+    fn a_session_whose_file_vanished_is_dropped_via_rule_one() {
+        let mut r = Roster::default();
+        let mut f = facts("a", "alpha", DiskStatus::Busy, 1_000);
+        r.tick(std::slice::from_ref(&f), &th(), 1_000);
+
+        f.session_file_present = false;
+        r.tick(std::slice::from_ref(&f), &th(), 2_000);
+
+        assert!(r.rows(2_000).is_empty(), "rule 1 must drop the session");
+    }
+
+    #[test]
+    fn a_session_absent_from_the_facts_entirely_is_dropped() {
+        let mut r = Roster::default();
+        let a = facts("a", "alpha", DiskStatus::Busy, 1_000);
+        let b = facts("b", "bravo", DiskStatus::Busy, 1_000);
+        r.tick(&[a, b.clone()], &th(), 1_000);
+        assert_eq!(r.rows(1_000).len(), 2);
+
+        // Discovery no longer enumerates "a" — its session file was deleted.
+        r.tick(std::slice::from_ref(&b), &th(), 2_000);
+
+        let rows = r.rows(2_000);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "bravo");
+    }
+
+    #[test]
+    fn acknowledge_silences_the_alert_without_changing_the_state() {
+        let mut r = Roster::default();
+        let mut f = facts("a", "alpha", DiskStatus::Busy, 1_000);
+
+        // The first tick seeds every session acknowledged (cold start), so the
+        // alert under test has to be raised on a LATER tick — otherwise this
+        // asserts nothing.
+        r.tick(std::slice::from_ref(&f), &th(), 1_000);
+
+        f.disk_status = DiskStatus::Idle;
+        r.tick(std::slice::from_ref(&f), &th(), 2_000);
+
+        assert_eq!(r.rows(2_000)[0].state, SessionState::Done);
+        assert_eq!(r.attention_count(), 1);
+        assert!(r.rows(2_000)[0].show_alert);
+
+        r.acknowledge(&SessionId("a".to_string()));
+
+        assert_eq!(r.attention_count(), 0);
+        assert!(!r.rows(2_000)[0].show_alert);
+        assert_eq!(
+            r.rows(2_000)[0].state,
+            SessionState::Done,
+            "acking silences the alert; the derived state only changes on the next tick"
+        );
+    }
+
+    #[test]
+    fn acknowledging_an_unknown_session_is_a_no_op() {
+        let mut r = Roster::default();
+        r.acknowledge(&SessionId("ghost".to_string()));
+        assert_eq!(r.attention_count(), 0);
+    }
+
+    #[test]
+    fn a_focused_tab_acknowledges_and_demotes_done_to_idle() {
+        let mut r = Roster::default();
+        let mut f = facts("a", "alpha", DiskStatus::Busy, 1_000);
+
+        // Start Busy so the cold-start seeding on tick one is not what silences
+        // this — the focused tab has to be the thing that does the work.
+        r.tick(std::slice::from_ref(&f), &th(), 1_000);
+
+        f.disk_status = DiskStatus::Idle;
+        r.tick(std::slice::from_ref(&f), &th(), 2_000);
+        assert_eq!(r.rows(2_000)[0].state, SessionState::Done);
+        assert!(
+            r.rows(2_000)[0].show_alert,
+            "a finish observed while watching genuinely alerts"
+        );
+
+        // Phase 4 sets this from focused_pid(); Phase 3 sets it by hand.
+        f.tab_focused = true;
+        r.tick(std::slice::from_ref(&f), &th(), 3_000);
+
+        assert_eq!(
+            r.rows(3_000)[0].state,
+            SessionState::Idle,
+            "rule 7: Idle + acknowledged -> Idle, on the same tick the tab is focused"
+        );
+        assert_eq!(r.attention_count(), 0);
+    }
+
+    #[test]
+    fn a_focused_tab_suppresses_the_escalation_effect() {
+        let mut r = Roster::default();
+        let mut f = facts("a", "alpha", DiskStatus::Busy, 1_000);
+        r.tick(std::slice::from_ref(&f), &th(), 1_000);
+
+        // It finishes while you are looking straight at it.
+        f.disk_status = DiskStatus::Idle;
+        f.tab_focused = true;
+        let effects = r.tick(std::slice::from_ref(&f), &th(), 2_000);
+        // Far past both rungs of the ladder.
+        let effects_later = r.tick(std::slice::from_ref(&f), &th(), 400_000);
+
+        assert!(effects.is_empty());
+        assert!(
+            effects_later.is_empty(),
+            "a tab you are looking at must never raise a desktop notification"
+        );
+    }
+
+    #[test]
+    fn rows_are_sorted_alerting_first_then_alphabetically() {
+        let mut r = Roster::default();
+        let mut zulu = facts("z", "zulu", DiskStatus::Busy, 1_000);
+        let alpha = facts("a", "alpha", DiskStatus::Busy, 1_000); // Busy -> quiet
+        let bravo = facts("b", "bravo", DiskStatus::Busy, 1_000); // Busy -> quiet
+        r.tick(
+            &[alpha.clone(), bravo.clone(), zulu.clone()],
+            &th(),
+            1_000,
+        );
+
+        // zulu finishes on a later tick, so the cold-start seeding does not silence
+        // it: it alerts, and an alerting row sorts above the quiet ones.
+        zulu.disk_status = DiskStatus::Idle;
+        r.tick(&[alpha, bravo, zulu], &th(), 2_000);
+
+        let names: Vec<String> = r.rows(2_000).into_iter().map(|x| x.name).collect();
+        assert_eq!(
+            names,
+            vec!["zulu".to_string(), "alpha".to_string(), "bravo".to_string()]
+        );
+    }
 }
