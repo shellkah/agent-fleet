@@ -2,6 +2,7 @@
 
 use crate::discovery::SessionMeta;
 use fleet_core::{DiskStatus, Millis, SessionId};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -10,6 +11,9 @@ use std::path::{Path, PathBuf};
 /// than reading from byte 0. Observed transcripts reach 1.8 MB and the panel
 /// only ever needs the tail.
 const TAIL_SEED: u64 = 64 * 1024;
+
+/// Longest step the panel will show; longer is truncated with `…`.
+const STEP_MAX: usize = 60;
 
 #[derive(Clone, Debug, Default)]
 pub struct Activity {
@@ -24,6 +28,11 @@ pub struct ActivityReader {
     /// Resolved `<enc-cwd>/<sessionId>.jsonl`, cached so the scan fallback
     /// runs at most once per session.
     paths: HashMap<SessionId, PathBuf>,
+    /// Last `tool_use` and assistant text seen *ever*, not just in the
+    /// current delta. A delta with no assistant line is the common case,
+    /// and the step must not blink back to a lower rung when it happens.
+    last_tool: HashMap<SessionId, String>,
+    last_text: HashMap<SessionId, String>,
 }
 
 impl ActivityReader {
@@ -32,6 +41,8 @@ impl ActivityReader {
             claude_dir,
             offsets: HashMap::new(),
             paths: HashMap::new(),
+            last_tool: HashMap::new(),
+            last_text: HashMap::new(),
         }
     }
 
@@ -59,24 +70,23 @@ impl ActivityReader {
         }
     }
 
-    /// The fallback chain from spec §5. This task builds the two ends of
-    /// it — rung 0 and rung 4 — and rungs 1–3 arrive in Tasks 6 and 7.
+    /// The fallback chain from spec §5. Rung 1 arrives in Task 7.
     ///
-    /// Rung 0 is `waiting_for`: when the session file says Claude is
-    /// waiting on the user, Claude Code has already written the reason for
-    /// the specific dialog it is holding open, and no rung below can beat
-    /// it. A `Waiting` session with no reason recorded falls through like
-    /// any other status rather than showing an empty step.
-    ///
-    /// The rung-4 match is exhaustive over all four `DiskStatus` variants
-    /// on purpose, with no catch-all: when the whitelist grows a fifth
-    /// value, this must fail to compile rather than quietly print `Idle`.
+    /// Rung 0 stays on top and now truncates like every other rung: the
+    /// reason is a string Claude Code chose, not one this reader bounded,
+    /// and a dialog's own wording can run past what the panel can show.
     fn step(&self, meta: &SessionMeta) -> String {
         if meta.status == DiskStatus::Waiting {
             let reason = meta.waiting_for.as_deref().unwrap_or_default().trim();
             if !reason.is_empty() {
-                return reason.to_string();
+                return truncate_step(reason);
             }
+        }
+        if let Some(tool) = self.last_tool.get(&meta.session_id) {
+            return tool.clone();
+        }
+        if let Some(text) = self.last_text.get(&meta.session_id) {
+            return text.clone();
         }
         match meta.status {
             DiskStatus::Busy => "Busy".to_string(),
@@ -128,6 +138,48 @@ impl ActivityReader {
         let complete = &buf[..=last_nl];
         self.offsets
             .insert(meta.session_id.clone(), start + complete.len() as u64);
+
+        let text = String::from_utf8_lossy(complete).into_owned();
+        let mut lines = text.lines();
+        if known.is_none() && start > 0 {
+            lines.next(); // seeded mid-file: the first line is a fragment
+        }
+        for line in lines {
+            self.absorb(meta, line);
+        }
+    }
+
+    /// Fold one transcript line into the remembered tool / text.
+    fn absorb(&mut self, meta: &SessionMeta, line: &str) {
+        let Ok(entry) = serde_json::from_str::<RawLine>(line) else {
+            return; // one bad line must not poison the rest of the delta
+        };
+        if entry.r#type.as_deref() != Some("assistant") {
+            return; // last-prompt / mode / permission-mode / attachment / …
+        }
+        let Some(message) = entry.message else {
+            return;
+        };
+        for block in message.content.unwrap_or_default() {
+            match block.r#type.as_deref() {
+                Some("tool_use") => {
+                    let name = block.name.unwrap_or_default();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let step = format_tool(&name, block.input.as_ref(), &meta.cwd);
+                    self.last_tool.insert(meta.session_id.clone(), step);
+                }
+                Some("text") => {
+                    let text = block.text.unwrap_or_default();
+                    if let Some(first) = text.lines().find(|l| !l.trim().is_empty()) {
+                        self.last_text
+                            .insert(meta.session_id.clone(), truncate_step(first));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// `<claude_dir>/projects/<enc-cwd>/<sessionId>.jsonl`.
@@ -193,6 +245,85 @@ fn newest_mtime(dir: &Path) -> Option<Millis> {
         .flatten()
         .filter_map(|e| mtime_millis(&e.path()))
         .max()
+}
+
+/// One transcript line. All-optional for the same reason `RawSession` is:
+/// a `user` line whose `content` is a bare string simply fails to parse and
+/// is skipped, which is the outcome we want anyway.
+#[derive(Deserialize)]
+struct RawLine {
+    r#type: Option<String>,
+    message: Option<RawMessage>,
+}
+
+#[derive(Deserialize)]
+struct RawMessage {
+    content: Option<Vec<RawBlock>>,
+}
+
+#[derive(Deserialize)]
+struct RawBlock {
+    r#type: Option<String>,
+    name: Option<String>,
+    text: Option<String>,
+    input: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// `("Edit", {"file_path": "/repo/src/main.rs"}, "/repo")` → `"Edit: src/main.rs"`.
+///
+/// The detail key is probed rather than matched per tool. One session's
+/// transcript on this machine contains `ToolSearch`, `DesignSync`,
+/// `TaskUpdate` and `Skill`; new tools ship constantly, and an unknown one
+/// should still name itself rather than vanish.
+fn format_tool(
+    name: &str,
+    input: Option<&serde_json::Map<String, serde_json::Value>>,
+    cwd: &Path,
+) -> String {
+    const DETAIL_KEYS: [&str; 5] = ["file_path", "description", "pattern", "query", "command"];
+
+    let detail = input.and_then(|map| {
+        DETAIL_KEYS.iter().find_map(|key| {
+            let value = map.get(*key)?.as_str()?;
+            if value.trim().is_empty() {
+                return None;
+            }
+            Some(if *key == "file_path" {
+                relativize(value, cwd)
+            } else {
+                value.trim().to_string()
+            })
+        })
+    });
+
+    match detail {
+        Some(d) => truncate_step(&format!("{name}: {d}")),
+        None => truncate_step(name),
+    }
+}
+
+/// A path under `cwd` shows as a relative path; anything else collapses to
+/// its file name, which is all the panel has room for.
+fn relativize(value: &str, cwd: &Path) -> String {
+    let path = Path::new(value);
+    if let Ok(rel) = path.strip_prefix(cwd) {
+        return rel.to_string_lossy().into_owned();
+    }
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| value.to_string())
+}
+
+/// Truncates on a char boundary — transcripts are full of non-ASCII, and
+/// byte-slicing them panics.
+fn truncate_step(s: &str) -> String {
+    let s = s.trim();
+    if s.chars().count() <= STEP_MAX {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(STEP_MAX - 1).collect();
+    out.push('…');
+    out
 }
 
 #[cfg(test)]
@@ -416,5 +547,162 @@ mod tests {
             Some(META_LINE.len() as u64 + 1),
             "the scan fallback located and consumed the transcript"
         );
+    }
+
+    /// A real assistant line carrying a `tool_use` block, trimmed to the
+    /// keys the reader looks at but with the real nesting and field names.
+    fn tool_line(name: &str, input_json: &str) -> String {
+        format!(
+            r#"{{"parentUuid":"a1b2","isSidechain":false,"cwd":"{CWD}","sessionId":"{SID}","version":"2.1.215","gitBranch":"main","type":"assistant","uuid":"bf9e5356-0000-4000-8000-000000000000","timestamp":"2026-07-19T10:45:27.517Z","message":{{"id":"msg_01","role":"assistant","model":"claude-opus-4-8","type":"message","content":[{{"type":"tool_use","id":"toolu_01","name":"{name}","input":{input_json}}}],"stop_reason":null,"usage":{{}}}}}}"#
+        )
+    }
+
+    /// A real assistant line carrying a `text` block.
+    fn text_line(text: &str) -> String {
+        format!(
+            r#"{{"parentUuid":"a1b2","isSidechain":false,"cwd":"{CWD}","sessionId":"{SID}","type":"assistant","uuid":"bf9e5357-0000-4000-8000-000000000000","timestamp":"2026-07-19T10:45:27.517Z","message":{{"id":"msg_02","role":"assistant","model":"claude-opus-4-8","type":"message","content":[{{"type":"text","text":"{text}"}}],"stop_reason":null,"usage":{{}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn the_last_tool_use_becomes_the_step_relative_to_cwd() {
+        let d = TempDir::new("act-tool");
+        d.write(
+            &transcript_rel(),
+            &format!(
+                "{META_LINE}\n{}\n",
+                tool_line(
+                    "Edit",
+                    r#"{"file_path":"/home/fxxx/projects/claude-overlay/src/main.rs","old_string":"a","new_string":"b","replace_all":false}"#
+                )
+            ),
+        );
+
+        let mut r = ActivityReader::new(d.path().to_path_buf());
+        assert_eq!(r.read(&meta(DiskStatus::Busy)).step, "Edit: src/main.rs");
+    }
+
+    #[test]
+    fn a_tool_use_outranks_an_earlier_or_later_assistant_text() {
+        let d = TempDir::new("act-tool-beats-text");
+        d.write(
+            &transcript_rel(),
+            &format!(
+                "{}\n{}\n{}\n",
+                text_line("First I will look around."),
+                tool_line("Read", r#"{"file_path":"/home/fxxx/projects/claude-overlay/Cargo.toml"}"#),
+                text_line("That is what I found.")
+            ),
+        );
+
+        let mut r = ActivityReader::new(d.path().to_path_buf());
+        // Spec §5 orders the chain by rung, not by recency: rung 2 wins.
+        assert_eq!(r.read(&meta(DiskStatus::Busy)).step, "Read: Cargo.toml");
+    }
+
+    #[test]
+    fn assistant_text_is_used_when_no_tool_use_exists_first_line_only() {
+        let d = TempDir::new("act-text");
+        d.write(
+            &transcript_rel(),
+            &format!("{META_LINE}\n{}\n", text_line("Now let me parallelize the six phase files.\\n\\nThen I will review them.")),
+        );
+
+        let mut r = ActivityReader::new(d.path().to_path_buf());
+        assert_eq!(
+            r.read(&meta(DiskStatus::Busy)).step,
+            "Now let me parallelize the six phase files."
+        );
+    }
+
+    #[test]
+    fn long_steps_are_truncated_on_a_char_boundary() {
+        let long = "é".repeat(200);
+        let out = truncate_step(&long);
+        assert_eq!(out.chars().count(), STEP_MAX);
+        assert!(out.ends_with('…'));
+        // The real bug this guards: byte-slicing multi-byte text panics.
+        assert!(out.is_char_boundary(out.len()));
+    }
+
+    #[test]
+    fn detail_keys_are_probed_so_unknown_tools_still_say_something() {
+        let cwd = PathBuf::from(CWD);
+        let parse = |s: &str| serde_json::from_str::<serde_json::Map<_, _>>(s).unwrap();
+
+        // Real shapes observed on this machine.
+        let bash = parse(r#"{"command":"cargo test","description":"Run the test suite"}"#);
+        assert_eq!(format_tool("Bash", Some(&bash), &cwd), "Bash: Run the test suite");
+
+        let agent = parse(r#"{"description":"Write phase 6 panel plan","subagent_type":"general-purpose","model":"opus"}"#);
+        assert_eq!(format_tool("Agent", Some(&agent), &cwd), "Agent: Write phase 6 panel plan");
+
+        let search = parse(r#"{"query":"select:Read,Edit","max_results":5}"#);
+        assert_eq!(format_tool("ToolSearch", Some(&search), &cwd), "ToolSearch: select:Read,Edit");
+
+        // A tool that ships next month with no key we recognise.
+        let future = parse(r#"{"somethingNew":{"nested":true}}"#);
+        assert_eq!(format_tool("FutureTool", Some(&future), &cwd), "FutureTool");
+        assert_eq!(format_tool("FutureTool", None, &cwd), "FutureTool");
+
+        // A file outside cwd collapses to its name; the panel has no room.
+        let outside = parse(r#"{"file_path":"/etc/hosts"}"#);
+        assert_eq!(format_tool("Read", Some(&outside), &cwd), "Read: hosts");
+    }
+
+    #[test]
+    fn the_step_survives_a_delta_containing_no_assistant_lines() {
+        let d = TempDir::new("act-memory");
+        let rel = transcript_rel();
+        d.write(
+            &rel,
+            &format!("{}\n", tool_line("Edit", r#"{"file_path":"/home/fxxx/projects/claude-overlay/src/main.rs"}"#)),
+        );
+
+        let mut r = ActivityReader::new(d.path().to_path_buf());
+        let m = meta(DiskStatus::Busy);
+        assert_eq!(r.read(&m).step, "Edit: src/main.rs");
+
+        // The next delta is nothing but metadata — the common case.
+        d.append(&rel, &format!("{META_LINE}\n"));
+        d.append(&rel, &format!(r#"{{"type":"permission-mode","permissionMode":"default","sessionId":"{SID}"}}"#));
+        d.append(&rel, "\n");
+
+        assert_eq!(
+            r.read(&m).step,
+            "Edit: src/main.rs",
+            "the step must not blink back to the disk status"
+        );
+    }
+
+    #[test]
+    fn a_malformed_line_is_skipped_without_poisoning_the_delta() {
+        let d = TempDir::new("act-malformed");
+        d.write(
+            &transcript_rel(),
+            &format!(
+                "{}\n{}\n{}\n{}\n",
+                "{not json at all",
+                r#"{"type":"assistant","message":{"content":"a string, not an array"}}"#,
+                r#"{"type":"assistant"}"#,
+                tool_line("Write", r#"{"file_path":"/home/fxxx/projects/claude-overlay/docs/x.md","content":"hi"}"#)
+            ),
+        );
+
+        let mut r = ActivityReader::new(d.path().to_path_buf());
+        assert_eq!(r.read(&meta(DiskStatus::Busy)).step, "Write: docs/x.md");
+    }
+
+    #[test]
+    fn a_truncated_final_line_degrades_to_the_previous_step() {
+        let d = TempDir::new("act-truncated");
+        let good = tool_line("Bash", r#"{"command":"cargo build","description":"Build the crate"}"#);
+        let mut body = format!("{good}\n");
+        // The process died mid-write, leaving half a line and no newline.
+        body.push_str(&tool_line("Edit", r#"{"file_path":"/home"#)[..80]);
+        d.write(&transcript_rel(), &body);
+
+        let mut r = ActivityReader::new(d.path().to_path_buf());
+        assert_eq!(r.read(&meta(DiskStatus::Busy)).step, "Bash: Build the crate");
     }
 }
