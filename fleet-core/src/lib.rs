@@ -16,4 +16,4 @@ pub mod state;
 pub(crate) mod testkit;
 
 pub use alert::{Effect, escalate};
-pub use state::{derive, DiskStatus, Facts, Millis, SessionId, SessionState, Thresholds, Tracked};
+pub use state::{DiskStatus, Facts, Millis, SessionId, SessionState, Thresholds, Tracked, derive};

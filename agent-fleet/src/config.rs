@@ -153,7 +153,9 @@ impl Config {
     /// Writes via temp-file-and-rename so a crash mid-write cannot leave a
     /// half-written config behind.
     fn save_to(&self, path: &Path) -> anyhow::Result<()> {
-        let dir = path.parent().context("config path has no parent directory")?;
+        let dir = path
+            .parent()
+            .context("config path has no parent directory")?;
         std::fs::create_dir_all(dir)?;
         let body = toml::to_string_pretty(self)?;
         let tmp = path.with_extension("toml.tmp");
@@ -200,7 +202,11 @@ mod tests {
     fn durations_are_forgiving_about_whitespace_and_case() {
         assert_eq!(parse_duration_ms("  45s  "), Some(45_000));
         assert_eq!(parse_duration_ms("30S"), Some(30_000));
-        assert_eq!(parse_duration_ms("120"), Some(120_000), "a bare number is seconds");
+        assert_eq!(
+            parse_duration_ms("120"),
+            Some(120_000),
+            "a bare number is seconds"
+        );
     }
 
     #[test]
@@ -238,7 +244,11 @@ mod tests {
     #[test]
     fn the_config_path_lands_under_agent_fleet() {
         let p = Config::path();
-        assert!(p.ends_with("agent-fleet/config.toml"), "got {}", p.display());
+        assert!(
+            p.ends_with("agent-fleet/config.toml"),
+            "got {}",
+            p.display()
+        );
     }
 
     /// Hand-rolled unique temp dir — no `tempfile` dependency in this tree.
@@ -270,7 +280,10 @@ mod tests {
 
     #[test]
     fn the_default_thresholds_are_the_cores_own_defaults() {
-        assert_eq!(Config::default().thresholds(), fleet_core::Thresholds::default());
+        assert_eq!(
+            Config::default().thresholds(),
+            fleet_core::Thresholds::default()
+        );
     }
 
     #[test]
@@ -377,7 +390,9 @@ prefer = ["konsole", "x11"]
     fn save_creates_the_directory_it_needs() {
         let dir = scratch_dir("mkdir");
         let path = dir.join("nested").join("deeper").join("config.toml");
-        Config::default().save_to(&path).expect("save must create parents");
+        Config::default()
+            .save_to(&path)
+            .expect("save must create parents");
         assert!(path.exists());
         std::fs::remove_dir_all(&dir).ok();
     }

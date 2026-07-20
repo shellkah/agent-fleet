@@ -352,7 +352,10 @@ mod tests {
         f.process_live = false;
         let t = derive(None, &f, &th(), 10_000).expect("a failed session stays on the roster");
         assert_eq!(t.state, SessionState::Failed);
-        assert_eq!(t.attention_gen, 1, "generation 0 means no episode has ever happened");
+        assert_eq!(
+            t.attention_gen, 1,
+            "generation 0 means no episode has ever happened"
+        );
         assert_eq!(t.acked_gen, None);
         assert!(t.show_alert());
     }
@@ -367,7 +370,10 @@ mod tests {
         assert_eq!(t0.started_at, 1_000);
         assert_eq!(t1.started_at, 1_000);
         assert_eq!(t2.started_at, 1_000);
-        assert_eq!(t2.entered_at, 3_000, "entered_at tracks the state, started_at does not");
+        assert_eq!(
+            t2.entered_at, 3_000,
+            "entered_at tracks the state, started_at does not"
+        );
     }
 
     #[test]
@@ -405,7 +411,10 @@ mod tests {
         prev.acked_gen = Some(1);
         prev.notified_at = Some(31_000);
         prev.renotified = true;
-        assert!(prev.acknowledged(), "precondition: the Done was acknowledged");
+        assert!(
+            prev.acknowledged(),
+            "precondition: the Done was acknowledged"
+        );
 
         let mut f = facts();
         f.disk_status = DiskStatus::Waiting;
@@ -413,12 +422,21 @@ mod tests {
         let t = derive(Some(&prev), &f, &th(), 61_000).unwrap();
 
         assert_eq!(t.state, SessionState::Blocked);
-        assert_eq!(t.attention_gen, 2, "a different attention state is a new episode");
+        assert_eq!(
+            t.attention_gen, 2,
+            "a different attention state is a new episode"
+        );
         assert_eq!(t.acked_gen, Some(1), "the old ack is kept but is now stale");
-        assert!(!t.acknowledged(), "the prompt must not hide behind the ack for the turn");
+        assert!(
+            !t.acknowledged(),
+            "the prompt must not hide behind the ack for the turn"
+        );
         assert!(t.show_alert());
         assert_eq!(t.entered_at, 61_000);
-        assert_eq!(t.notified_at, None, "escalation is per generation and restarts");
+        assert_eq!(
+            t.notified_at, None,
+            "escalation is per generation and restarts"
+        );
         assert!(!t.renotified);
     }
 
@@ -459,7 +477,10 @@ mod tests {
     fn leaving_an_attention_state_acknowledges_it() {
         let mut prev = tracked(SessionState::Done, 1, 1_000);
         prev.notified_at = Some(31_000);
-        assert!(!prev.acknowledged(), "precondition: it was never acknowledged");
+        assert!(
+            !prev.acknowledged(),
+            "precondition: it was never acknowledged"
+        );
 
         let t = derive(Some(&prev), &facts(), &th(), 2_000).unwrap();
         assert_eq!(t.state, SessionState::Busy);
@@ -467,7 +488,10 @@ mod tests {
         assert_eq!(t.acked_gen, Some(1));
         assert!(t.acknowledged());
         assert!(!t.show_alert());
-        assert_eq!(t.notified_at, None, "the ladder is reset for the next episode");
+        assert_eq!(
+            t.notified_at, None,
+            "the ladder is reset for the next episode"
+        );
     }
 
     #[test]
@@ -481,7 +505,10 @@ mod tests {
         let done = derive(Some(&busy), &f, &th(), 9_000).unwrap();
         assert_eq!(done.state, SessionState::Done);
         assert_eq!(done.attention_gen, 2);
-        assert!(!done.acknowledged(), "the auto-ack was for the previous episode");
+        assert!(
+            !done.acknowledged(),
+            "the auto-ack was for the previous episode"
+        );
         assert!(done.show_alert());
     }
 
@@ -508,7 +535,11 @@ mod tests {
         f.waiting_for = Some("Bash command needs approval".to_string());
         f.tab_focused = true;
         let t = derive(Some(&prev), &f, &th(), 3_000).unwrap();
-        assert_eq!(t.state, SessionState::Blocked, "you still have not answered it");
+        assert_eq!(
+            t.state,
+            SessionState::Blocked,
+            "you still have not answered it"
+        );
         assert_eq!(t.attention_gen, 1);
         assert!(!t.show_alert(), "but it stops escalating");
     }
@@ -548,7 +579,10 @@ mod tests {
         f.disk_status = DiskStatus::Idle;
         let t = derive(Some(&t), &f, &th(), 4_500).unwrap();
         assert_eq!((t.state, t.attention_gen), (SessionState::Done, 2));
-        assert!(t.show_alert(), "a fresh finish alerts even though the prompt was acked");
+        assert!(
+            t.show_alert(),
+            "a fresh finish alerts even though the prompt was acked"
+        );
 
         // the user clicks the row -- Phase 3's Roster::acknowledge, by hand here
         let mut t = t;
@@ -601,19 +635,32 @@ mod tests {
 
         let s = DiskStatus::Busy;
         assert_eq!(s, DiskStatus::Busy);
-        assert_eq!(s, DiskStatus::Busy, "DiskStatus is Copy, not moved by comparison");
+        assert_eq!(
+            s,
+            DiskStatus::Busy,
+            "DiskStatus is Copy, not moved by comparison"
+        );
     }
 
     #[test]
     fn millis_is_wide_enough_for_wall_clock_timestamps() {
         let now: Millis = 1_784_453_115_035;
-        assert!(now > u64::from(u32::MAX), "u32 milliseconds would have wrapped in 1970");
+        assert!(
+            now > u64::from(u32::MAX),
+            "u32 milliseconds would have wrapped in 1970"
+        );
     }
 
     #[test]
     fn exactly_four_of_the_six_states_need_attention() {
-        assert!(!SessionState::Busy.needs_attention(), "working is not a request");
-        assert!(!SessionState::Idle.needs_attention(), "finished and acknowledged is quiet");
+        assert!(
+            !SessionState::Busy.needs_attention(),
+            "working is not a request"
+        );
+        assert!(
+            !SessionState::Idle.needs_attention(),
+            "finished and acknowledged is quiet"
+        );
         assert!(SessionState::Done.needs_attention());
         assert!(SessionState::Blocked.needs_attention());
         assert!(SessionState::Stalled.needs_attention());
@@ -672,7 +719,10 @@ mod tests {
         // session, so pin both halves of it here.
         let f = crate::testkit::facts();
         assert_eq!(f.disk_status, DiskStatus::Busy);
-        assert_eq!(f.waiting_for, None, "a busy session is not waiting on anyone");
+        assert_eq!(
+            f.waiting_for, None,
+            "a busy session is not waiting on anyone"
+        );
     }
 
     #[test]
@@ -687,7 +737,10 @@ mod tests {
 
         assert_eq!(a.disk_status, DiskStatus::Busy, "the baseline is untouched");
         assert_eq!(a.waiting_for, None);
-        assert_eq!(b.waiting_for.as_deref(), Some("Bash command needs approval"));
+        assert_eq!(
+            b.waiting_for.as_deref(),
+            Some("Bash command needs approval")
+        );
     }
 
     #[test]
@@ -708,7 +761,10 @@ mod tests {
         t.acked_gen = Some(1);
         assert!(t.acknowledged());
         t.acked_gen = Some(2);
-        assert!(!t.acknowledged(), "an ack for a generation we never reached counts for nothing");
+        assert!(
+            !t.acknowledged(),
+            "an ack for a generation we never reached counts for nothing"
+        );
     }
 
     #[test]
@@ -718,7 +774,11 @@ mod tests {
 
         t.acked_gen = Some(3);
         assert!(!t.show_alert(), "acknowledging silences the alert");
-        assert_eq!(t.state, SessionState::Blocked, "but it does not change the state");
+        assert_eq!(
+            t.state,
+            SessionState::Blocked,
+            "but it does not change the state"
+        );
 
         t.state = SessionState::Busy;
         t.acked_gen = None;
@@ -739,14 +799,18 @@ mod tests {
         let mut f = facts();
         f.session_file_present = false;
         f.process_live = false;
-        assert_eq!(classify(None, &f, &th(), 10_000), None, "a clean exit is not a failure");
+        assert_eq!(
+            classify(None, &f, &th(), 10_000),
+            None,
+            "a clean exit is not a failure"
+        );
     }
 
     #[test]
     fn rule_1_outranks_every_other_rule() {
         let mut f = facts();
         f.session_file_present = false;
-        f.process_live = false;              // rule 2 would say Failed
+        f.process_live = false; // rule 2 would say Failed
         f.disk_status = DiskStatus::Waiting; // rule 3 will say Blocked once Task 6 lands
         f.waiting_for = Some("Bash command needs approval".to_string());
         let prev = tracked(SessionState::Blocked, 1, 0);
@@ -759,7 +823,10 @@ mod tests {
         f.process_live = false;
         f.disk_status = DiskStatus::Busy;
         f.status_updated_at = 9_999;
-        assert_eq!(classify(None, &f, &th(), 10_000), Some(SessionState::Failed));
+        assert_eq!(
+            classify(None, &f, &th(), 10_000),
+            Some(SessionState::Failed)
+        );
     }
 
     #[test]
@@ -770,7 +837,10 @@ mod tests {
         f.last_activity_at = 0;
         let mut prev = tracked(SessionState::Idle, 1, 0);
         prev.acked_gen = Some(1);
-        assert_eq!(classify(Some(&prev), &f, &th(), 900_000), Some(SessionState::Failed));
+        assert_eq!(
+            classify(Some(&prev), &f, &th(), 900_000),
+            Some(SessionState::Failed)
+        );
     }
 
     #[test]
@@ -778,7 +848,10 @@ mod tests {
         let mut f = facts();
         f.disk_status = DiskStatus::Busy;
         f.last_activity_at = 0;
-        assert_eq!(classify(None, &f, &th(), 180_001), Some(SessionState::Stalled));
+        assert_eq!(
+            classify(None, &f, &th(), 180_001),
+            Some(SessionState::Stalled)
+        );
     }
 
     #[test]
@@ -793,8 +866,14 @@ mod tests {
     fn rule_5_respects_a_configured_threshold_rather_than_a_hardcoded_one() {
         let mut f = facts();
         f.last_activity_at = 0;
-        let quick = Thresholds { stall_after: 5_000, ..Thresholds::default() };
-        assert_eq!(classify(None, &f, &quick, 5_001), Some(SessionState::Stalled));
+        let quick = Thresholds {
+            stall_after: 5_000,
+            ..Thresholds::default()
+        };
+        assert_eq!(
+            classify(None, &f, &quick, 5_001),
+            Some(SessionState::Stalled)
+        );
         assert_eq!(classify(None, &f, &quick, 5_000), Some(SessionState::Busy));
     }
 
@@ -834,7 +913,10 @@ mod tests {
         f.disk_status = DiskStatus::Idle;
         let mut prev = tracked(SessionState::Done, 1, 5_000);
         prev.acked_gen = Some(1);
-        assert_eq!(classify(Some(&prev), &f, &th(), 10_000), Some(SessionState::Idle));
+        assert_eq!(
+            classify(Some(&prev), &f, &th(), 10_000),
+            Some(SessionState::Idle)
+        );
     }
 
     #[test]
@@ -843,7 +925,10 @@ mod tests {
         f.disk_status = DiskStatus::Idle;
         let mut prev = tracked(SessionState::Idle, 1, 5_000);
         prev.acked_gen = Some(1);
-        assert_eq!(classify(Some(&prev), &f, &th(), 9_999_000), Some(SessionState::Idle));
+        assert_eq!(
+            classify(Some(&prev), &f, &th(), 9_999_000),
+            Some(SessionState::Idle)
+        );
     }
 
     #[test]
@@ -851,7 +936,10 @@ mod tests {
         let mut f = facts();
         f.disk_status = DiskStatus::Idle;
         let prev = tracked(SessionState::Done, 1, 5_000); // acked_gen is None
-        assert_eq!(classify(Some(&prev), &f, &th(), 10_000), Some(SessionState::Done));
+        assert_eq!(
+            classify(Some(&prev), &f, &th(), 10_000),
+            Some(SessionState::Done)
+        );
     }
 
     #[test]
@@ -860,7 +948,10 @@ mod tests {
         f.disk_status = DiskStatus::Idle;
         let mut prev = tracked(SessionState::Done, 4, 5_000);
         prev.acked_gen = Some(3);
-        assert_eq!(classify(Some(&prev), &f, &th(), 10_000), Some(SessionState::Done));
+        assert_eq!(
+            classify(Some(&prev), &f, &th(), 10_000),
+            Some(SessionState::Done)
+        );
     }
 
     #[test]
@@ -872,7 +963,10 @@ mod tests {
         f.disk_status = DiskStatus::Idle;
         let mut prev = tracked(SessionState::Busy, 1, 5_000);
         prev.acked_gen = Some(1);
-        assert_eq!(classify(Some(&prev), &f, &th(), 10_000), Some(SessionState::Done));
+        assert_eq!(
+            classify(Some(&prev), &f, &th(), 10_000),
+            Some(SessionState::Done)
+        );
     }
 
     #[test]
@@ -883,7 +977,10 @@ mod tests {
         f.disk_status = DiskStatus::Idle;
         let mut prev = tracked(SessionState::Blocked, 2, 5_000);
         prev.acked_gen = Some(2);
-        assert_eq!(classify(Some(&prev), &f, &th(), 10_000), Some(SessionState::Done));
+        assert_eq!(
+            classify(Some(&prev), &f, &th(), 10_000),
+            Some(SessionState::Done)
+        );
     }
 
     #[test]
@@ -904,7 +1001,10 @@ mod tests {
         let mut f = facts();
         f.disk_status = DiskStatus::Waiting;
         f.waiting_for = Some("Bash command needs approval".to_string());
-        assert_eq!(classify(None, &f, &th(), 1_000), Some(SessionState::Blocked));
+        assert_eq!(
+            classify(None, &f, &th(), 1_000),
+            Some(SessionState::Blocked)
+        );
     }
 
     /// Rule 3 outranks the stall rule. A session parked on a permission prompt
@@ -931,7 +1031,11 @@ mod tests {
         let first = classify(None, &f, &th(), 1_000);
         let second = classify(None, &f, &th(), 5 * 60 * 1_000);
         assert_eq!(first, Some(SessionState::Blocked));
-        assert_eq!(second, Some(SessionState::Blocked), "must not decay into Stalled");
+        assert_eq!(
+            second,
+            Some(SessionState::Blocked),
+            "must not decay into Stalled"
+        );
     }
 
     /// Liveness still wins: a dead process is Failed even if the last status it
@@ -971,9 +1075,14 @@ mod tests {
         let got = classify(Some(&prev), &f, &th(), 10_000);
 
         assert_eq!(got, Some(SessionState::Idle));
-        assert_ne!(got, Some(SessionState::Done), "typing `!` is not a finished turn");
+        assert_ne!(
+            got,
+            Some(SessionState::Done),
+            "typing `!` is not a finished turn"
+        );
         assert!(
-            !got.expect("a live session stays on the roster").needs_attention(),
+            !got.expect("a live session stays on the roster")
+                .needs_attention(),
             "shell must never raise attention"
         );
     }
@@ -992,7 +1101,11 @@ mod tests {
         let got = classify(Some(&prev), &f, &th(), 60 * 60 * 1_000);
 
         assert_eq!(got, Some(SessionState::Idle));
-        assert_ne!(got, Some(SessionState::Stalled), "an hour in a shell is not a stall");
+        assert_ne!(
+            got,
+            Some(SessionState::Stalled),
+            "an hour in a shell is not a stall"
+        );
     }
 
     /// Whatever the session was doing before, `shell` resolves to the same calm
@@ -1032,7 +1145,10 @@ mod tests {
         let mut f = facts();
         f.disk_status = DiskStatus::Shell;
         f.process_live = false;
-        assert_eq!(classify(None, &f, &th(), 10_000), Some(SessionState::Failed));
+        assert_eq!(
+            classify(None, &f, &th(), 10_000),
+            Some(SessionState::Failed)
+        );
 
         f.process_live = true;
         f.session_file_present = false;
